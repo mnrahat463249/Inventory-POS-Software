@@ -1,0 +1,103 @@
+@import "tailwindcss";
+@import "./styles/elastic-scroll.css";
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --color-bg: #F8FAFC;
+  --color-surface: #FFFFFF;
+  --color-primary: #328CC6;
+  --color-primary-hover: #2776A8;
+  --color-primary-light: #EBF5FB;
+  --color-ink: #202B3C;
+  --color-muted: #7B8494;
+  --color-border: #E5EAF0;
+  --color-success: #299D50;
+  --color-warning: #E6A23C;
+  --color-danger: #D94B4B;
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+    border-color: #E5EAF0;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    max-width: 100%;
+    height: 100%;
+    min-height: 100dvh;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #F8FAFC;
+    color: #202B3C;
+    font-family: var(--font-sans);
+    color-scheme: light only;
+  }
+}
+
+/* Subtle 150ms opacity-only route transition (no translate, scale, zoom, or bounce) */
+@keyframes routeFadeIn {
+  from {
+    opacity: 0.9;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.route-content-fade {
+  animation: routeFadeIn 150ms ease forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .route-content-fade {
+    animation: none;
+  }
+}
+
+/* Subtle clean scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Print styles for A4 Invoice, 80mm Thermal Receipt & Barcodes */
+@media print {
+  html,
+  body,
+  #root {
+    height: auto !important;
+    overflow: visible !important;
+    background: #FFFFFF !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+}

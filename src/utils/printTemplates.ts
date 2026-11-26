@@ -1,0 +1,312 @@
+import { formatCurrency } from './currency'
+import { formatDateTime, formatExpiryShort } from './date'
+import { renderBarcodeToSvgString } from './barcode'
+import { openPrintWindow } from './export'
+import type { AppSettings, Customer, Payment, Product, Sale, SaleItem } from '@/types'
+
+function esc(val?: string | null): string {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
+function getLogoHtml(settings?: AppSettings): string {
+  if (settings?.store.logoUrl) {
+    return `<img src="${settings.store.logoUrl}" alt="Logo" style="height:36px;max-width:120px;object-fit:contain;" />`
+  }
+  return `<svg width="32" height="32" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <path d="M14.2 3.5C14.2 2.4 15.1 1.5 16.2 1.5H19.8C20.9 1.5 21.8 2.4 21.8 3.5V14.2H32.5C33.6 14.2 34.5 15.1 34.5 16.2V19.8C34.5 20.9 33.6 21.8 32.5 21.8H21.8V32.5C21.8 33.6 20.9 34.5 19.8 34.5H16.2C15.1 34.5 14.2 33.6 14.2 32.5V21.8H3.5C2.4 21.8 1.5 20.9 1.5 19.8V16.2C1.5 15.1 2.4 14.2 3.5 14.2H14.2V3.5Z" fill="#328CC6"/>
+    <rect x="14.5" y="14.5" width="7" height="7" rx="1.6" fill="#FFFFFF"/>
+  </svg>`
+}
+
+export function printA4Invoice(sale: Sale, items: SaleItem[], settings?: AppSettings): void {
+  const storeName = settings?.store.storeName || 'Demo Pharmacy'
+  const address = settings?.store.address || 'Dhaka, Bangladesh'
+  const phone = settings?.store.phone || '+880 1711-000100'
+  const email = settings?.store.email || 'info@demopharmacy.bd'
+  const license = settings?.store.licenseNumber || 'DGDA-DHK-2026-04921'
+
+  const rowsHtml = items
+    .map(
+      (item, idx) => `
+      <tr>
+        <td style="padding:8px;border-bottom:1px solid #E5EAF0;text-align:center;">${idx + 1}</td>
+        <td style="padding:8px;border-bottom:1px solid #E5EAF0;">
+          <div style="font-weight:600;color:#202B3C;">${esc(item.productName)}</div>
+          <div style="font-size:11px;color:#7B8494;">SKU: ${esc(item.sku)} ${item.batchAllocations.length ? `| Batch: ${item.batchAllocations.map((b) => esc(b.batchNumber)).join(', ')}` : ''}</div>
+        </td>
+        <td style="padding:8px;border-bottom:1px solid #E5EAF0;text-align:center;">${item.quantity} ${esc(item.unit)}</td>
+        <td style="padding:8px;border-bottom:1px solid #E5EAF0;text-align:right;">${formatCurrency(item.unitPrice)}</td>
+        <td style="padding:8px;border-bottom:1px solid #E5EAF0;text-align:right;font-weight:600;">${formatCurrency(item.lineTotal)}</td>
+      </tr>`
+    )
+    .join('')
+
+  const html = `
+    <div style="max-width:780px;margin:0 auto;padding:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #328CC6;padding-bottom:14px;margin-bottom:18px;">
+        <div style="display:flex;align-items:center;gap:12px;">
+          ${getLogoHtml(settings)}
+          <div>
+            <div style="font-size:20px;font-weight:700;color:#202B3C;">${esc(storeName)}</div>
+            <div style="font-size:12px;color:#7B8494;">${esc(address)}</div>
+            <div style="font-size:12px;color:#7B8494;">Phone: ${esc(phone)} | Email: ${esc(email)}</div>
+            <div style="font-size:11px;color:#7B8494;">Drug License: ${esc(license)}</div>
+          </div>
+        </div>
+        <div style="text-align:right;">
+          <div style="font-size:18px;font-weight:700;color:#328CC6;">PHARMACY INVOICE</div>
+          <div style="font-size:13px;font-weight:600;margin-top:4px;">${esc(sale.invoiceNumber)}</div>
+          <div style="font-size:12px;color:#7B8494;">Date: ${formatDateTime(sale.createdAt)}</div>
+          <div style="font-size:12px;color:#7B8494;">Cashier: ${esc(sale.cashierName)}</div>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;background:#F8FAFC;border:1px solid #E5EAF0;border-radius:6px;padding:12px;margin-bottom:18px;font-size:12px;">
+        <div>
+          <div style="font-size:11px;font-weight:700;color:#7B8494;text-transform:uppercase;">Customer / Purchaser</div>
+          <div style="font-size:14px;font-weight:600;margin-top:2px;">${esc(sale.customerName)}</div>
+          ${sale.customerPhone ? `<div>Phone: ${esc(sale.customerPhone)}</div>` : ''}
+          ${sale.patientName ? `<div style="margin-top:4px;"><strong>Patient:</strong> ${esc(sale.patientName)}</div>` : ''}
+        </div>
+        <div style="text-align:right;">
+          ${sale.prescriptionRef ? `<div><strong>Prescription Ref:</strong> ${esc(sale.prescriptionRef)}</div>` : ''}
+          ${sale.doctorName ? `<div><strong>Doctor:</strong> ${esc(sale.doctorName)}</div>` : ''}
+          <div><strong>Payment Method:</strong> ${esc(sale.paymentMethod.replace('_', ' ').toUpperCase())}</div>
+          <div><strong>Status:</strong> ${esc(sale.paymentStatus.toUpperCase())}</div>
+        </div>
+      </div>
+
+      <table style="font-size:12px;margin-bottom:18px;">
+        <thead>
+          <tr style="background:#F8FAFC;border-top:1px solid #E5EAF0;border-bottom:1px solid #E5EAF0;">
+            <th style="padding:8px;width:40px;text-align:center;">#</th>
+            <th style="padding:8px;text-align:left;">Medicine / Item</th>
+            <th style="padding:8px;text-align:center;">Qty</th>
+            <th style="padding:8px;text-align:right;">Unit Price</th>
+            <th style="padding:8px;text-align:right;">Line Total</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+
+      <div style="display:flex;justify-content:flex-end;">
+        <div style="width:280px;font-size:12px;">
+          <div style="display:flex;justify-content:space-between;padding:4px 0;"><span>Subtotal</span><span>${formatCurrency(sale.subtotal)}</span></div>
+          ${sale.discountAmount > 0 ? `<div style="display:flex;justify-content:space-between;padding:4px 0;color:#299D50;"><span>Discount</span><span>-${formatCurrency(sale.discountAmount)}</span></div>` : ''}
+          ${sale.insuranceAmount > 0 ? `<div style="display:flex;justify-content:space-between;padding:4px 0;color:#328CC6;"><span>Insurance (${esc(sale.insuranceProvider || 'Coverage')})</span><span>-${formatCurrency(sale.insuranceAmount)}</span></div>` : ''}
+          <div style="display:flex;justify-content:space-between;padding:4px 0;"><span>VAT (${sale.vatRate}%)</span><span>${formatCurrency(sale.vatAmount)}</span></div>
+          ${sale.deliveryCharge > 0 ? `<div style="display:flex;justify-content:space-between;padding:4px 0;"><span>Delivery</span><span>${formatCurrency(sale.deliveryCharge)}</span></div>` : ''}
+          <div style="display:flex;justify-content:space-between;padding:8px 0;margin-top:4px;border-top:2px solid #202B3C;font-size:15px;font-weight:700;">
+            <span>Grand Total</span><span style="color:#328CC6;">${formatCurrency(sale.grandTotal)}</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;padding:4px 0;"><span>Paid Amount</span><span>${formatCurrency(sale.paidAmount)}</span></div>
+          ${sale.dueAmount > 0 ? `<div style="display:flex;justify-content:space-between;padding:4px 0;color:#D94B4B;font-weight:600;"><span>Due Balance</span><span>${formatCurrency(sale.dueAmount)}</span></div>` : ''}
+        </div>
+      </div>
+
+      <div style="margin-top:34px;border-top:1px dashed #CBD5E1;padding-top:12px;font-size:11px;color:#7B8494;text-align:center;">
+        <div>${esc(settings?.pos.receiptFooter || 'Thank you for visiting Demo Pharmacy.')}</div>
+        <div style="margin-top:4px;">Software: Demo Pharmacy Management | Currency: BDT (৳)</div>
+      </div>
+    </div>
+  `
+  openPrintWindow(`Invoice ${sale.invoiceNumber} — ${storeName}`, html, '@page { size: A4; margin: 12mm; }')
+}
+
+export function printThermalReceipt80mm(sale: Sale, items: SaleItem[], settings?: AppSettings): void {
+  const storeName = settings?.store.storeName || 'Demo Pharmacy'
+  const address = settings?.store.address || 'Dhaka, Bangladesh'
+  const phone = settings?.store.phone || '+880 1711-000100'
+
+  const rowsHtml = items
+    .map(
+      (i) => `
+      <tr>
+        <td style="padding:4px 0;border-bottom:1px dotted #CBD5E1;">
+          <div style="font-weight:600;">${esc(i.productName)}</div>
+          <div style="font-size:10px;color:#64748B;">${i.quantity} x ${formatCurrency(i.unitPrice)}</div>
+        </td>
+        <td style="padding:4px 0;border-bottom:1px dotted #CBD5E1;text-align:right;font-weight:600;vertical-align:top;">
+          ${formatCurrency(i.lineTotal)}
+        </td>
+      </tr>`
+    )
+    .join('')
+
+  const html = `
+    <div style="width:74mm;margin:0 auto;font-size:11px;line-height:1.4;">
+      <div style="text-align:center;border-bottom:1px dashed #202B3C;padding-bottom:8px;margin-bottom:8px;">
+        ${settings?.pos.showLogoOnReceipt !== false ? `<div style="margin-bottom:4px;">${getLogoHtml(settings)}</div>` : ''}
+        <div style="font-size:15px;font-weight:700;">${esc(storeName)}</div>
+        <div style="font-size:10px;color:#475569;">${esc(address)}</div>
+        <div style="font-size:10px;color:#475569;">Tel: ${esc(phone)}</div>
+      </div>
+      <div style="margin-bottom:8px;font-size:10px;">
+        <div><strong>Inv:</strong> ${esc(sale.invoiceNumber)}</div>
+        <div><strong>Date:</strong> ${formatDateTime(sale.createdAt)}</div>
+        <div><strong>Customer:</strong> ${esc(sale.customerName)}</div>
+        ${sale.patientName ? `<div><strong>Patient:</strong> ${esc(sale.patientName)}</div>` : ''}
+        ${sale.prescriptionRef ? `<div><strong>Rx Ref:</strong> ${esc(sale.prescriptionRef)}</div>` : ''}
+        ${sale.doctorName ? `<div><strong>Doctor:</strong> ${esc(sale.doctorName)}</div>` : ''}
+      </div>
+      <table style="font-size:11px;margin-bottom:8px;">
+        <thead>
+          <tr style="border-top:1px dashed #202B3C;border-bottom:1px dashed #202B3C;">
+            <th style="text-align:left;padding:4px 0;">Item</th>
+            <th style="text-align:right;padding:4px 0;">Total</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+      <div style="border-top:1px dashed #202B3C;padding-top:6px;font-size:11px;">
+        <div style="display:flex;justify-content:space-between;"><span>Subtotal</span><span>${formatCurrency(sale.subtotal)}</span></div>
+        ${sale.discountAmount > 0 ? `<div style="display:flex;justify-content:space-between;"><span>Discount</span><span>-${formatCurrency(sale.discountAmount)}</span></div>` : ''}
+        ${sale.insuranceAmount > 0 ? `<div style="display:flex;justify-content:space-between;"><span>Insurance</span><span>-${formatCurrency(sale.insuranceAmount)}</span></div>` : ''}
+        <div style="display:flex;justify-content:space-between;"><span>VAT (${sale.vatRate}%)</span><span>${formatCurrency(sale.vatAmount)}</span></div>
+        ${sale.deliveryCharge > 0 ? `<div style="display:flex;justify-content:space-between;"><span>Delivery</span><span>${formatCurrency(sale.deliveryCharge)}</span></div>` : ''}
+        <div style="display:flex;justify-content:space-between;font-size:13px;font-weight:700;margin-top:4px;padding-top:4px;border-top:1px solid #202B3C;">
+          <span>TOTAL</span><span>${formatCurrency(sale.grandTotal)}</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;margin-top:4px;"><span>Paid (${esc(sale.paymentMethod.toUpperCase())})</span><span>${formatCurrency(sale.paidAmount)}</span></div>
+        ${sale.changeAmount > 0 ? `<div style="display:flex;justify-content:space-between;"><span>Change</span><span>${formatCurrency(sale.changeAmount)}</span></div>` : ''}
+        ${sale.dueAmount > 0 ? `<div style="display:flex;justify-content:space-between;font-weight:700;"><span>Due</span><span>${formatCurrency(sale.dueAmount)}</span></div>` : ''}
+      </div>
+      <div style="text-align:center;margin-top:10px;border-top:1px dashed #202B3C;padding-top:6px;font-size:10px;color:#475569;">
+        <div>${esc(settings?.pos.receiptHeader || 'Thank you for choosing Demo Pharmacy')}</div>
+        <div style="margin-top:2px;">${esc(settings?.pos.receiptFooter || '')}</div>
+      </div>
+    </div>
+  `
+  openPrintWindow(`Receipt ${sale.invoiceNumber}`, html, '@page { size: 80mm auto; margin: 2mm; }')
+}
+
+export function printProductBarcodes(
+  product: Product,
+  copies = 6,
+  storeName = 'Demo Pharmacy'
+): void {
+  const svgStr = renderBarcodeToSvgString(product.barcode, {
+    width: 1.4,
+    height: 36,
+    fontSize: 10,
+  })
+
+  const labels = Array.from({ length: Math.max(1, Math.min(60, copies)) })
+    .map(
+      () => `
+      <div style="border:1px dashed #CBD5E1;border-radius:4px;padding:8px;text-align:center;page-break-inside:avoid;">
+        <div style="font-size:9px;font-weight:700;color:#328CC6;text-transform:uppercase;">${esc(storeName)}</div>
+        <div style="font-size:11px;font-weight:700;color:#202B3C;margin:2px 0;">${esc(product.name)}</div>
+        <div style="margin:2px auto;display:flex;justify-content:center;">${svgStr}</div>
+        <div style="display:flex;justify-content:space-between;font-size:10px;margin-top:2px;">
+          <span>${formatExpiryShort(product.expiryDate)}</span>
+          <strong>${formatCurrency(product.sellingPrice)} / ${esc(product.unit)}</strong>
+        </div>
+      </div>`
+    )
+    .join('')
+
+  const html = `
+    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;">
+      ${labels}
+    </div>
+  `
+  openPrintWindow(`Barcodes — ${product.name}`, html, '@page { size: A4; margin: 10mm; }')
+}
+
+export function printCustomerStatement(
+  customer: Customer,
+  sales: Sale[],
+  payments: Payment[],
+  settings?: AppSettings
+): void {
+  const storeName = settings?.store.storeName || 'Demo Pharmacy'
+  const rows = sales
+    .map(
+      (s) => `
+      <tr>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;">${formatDateTime(s.createdAt)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;font-weight:600;">${esc(s.invoiceNumber)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;">${esc(s.patientName || 'General Sale')}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;">${formatCurrency(s.grandTotal)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;color:#299D50;">${formatCurrency(s.paidAmount)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;color:#D94B4B;">${formatCurrency(s.dueAmount)}</td>
+      </tr>`
+    )
+    .join('')
+
+  const payRows = payments
+    .map(
+      (p) => `
+      <tr>
+        <td style="padding:6px;border-bottom:1px solid #E5EAF0;">${formatDateTime(p.createdAt)}</td>
+        <td style="padding:6px;border-bottom:1px solid #E5EAF0;">${esc(p.paymentNumber)}</td>
+        <td style="padding:6px;border-bottom:1px solid #E5EAF0;text-transform:uppercase;">${esc(p.method)}</td>
+        <td style="padding:6px;border-bottom:1px solid #E5EAF0;text-align:right;font-weight:600;color:#299D50;">${formatCurrency(p.amount)}</td>
+      </tr>`
+    )
+    .join('')
+
+  const html = `
+    <div style="max-width:780px;margin:0 auto;padding:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #328CC6;padding-bottom:12px;margin-bottom:16px;">
+        <div style="display:flex;align-items:center;gap:10px;">
+          ${getLogoHtml(settings)}
+          <div>
+            <div style="font-size:18px;font-weight:700;">${esc(storeName)}</div>
+            <div style="font-size:11px;color:#7B8494;">${esc(settings?.store.address || 'Dhaka, Bangladesh')}</div>
+          </div>
+        </div>
+        <div style="text-align:right;">
+          <div style="font-size:16px;font-weight:700;color:#328CC6;">CUSTOMER ACCOUNT STATEMENT</div>
+          <div style="font-size:11px;color:#7B8494;">Generated: ${formatDateTime(new Date().toISOString())}</div>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;background:#F8FAFC;border:1px solid #E5EAF0;border-radius:6px;padding:12px;margin-bottom:16px;font-size:12px;">
+        <div>
+          <div style="font-weight:700;font-size:14px;">${esc(customer.name)} (${esc(customer.customerCode)})</div>
+          <div>Phone: ${esc(customer.phone)}${customer.altPhone ? ` / ${esc(customer.altPhone)}` : ''}</div>
+          ${customer.address ? `<div>Address: ${esc(customer.address)}</div>` : ''}
+        </div>
+        <div style="text-align:right;">
+          <div>Total Orders: <strong>${customer.totalOrders}</strong></div>
+          <div>Total Purchases: <strong>${formatCurrency(customer.totalPurchases)}</strong></div>
+          <div style="color:#D94B4B;font-size:14px;font-weight:700;margin-top:4px;">Outstanding Due: ${formatCurrency(customer.outstandingBalance)}</div>
+        </div>
+      </div>
+
+      <h3 style="font-size:13px;margin:12px 0 6px;">Invoice History (${sales.length})</h3>
+      <table style="font-size:11px;margin-bottom:18px;">
+        <thead>
+          <tr style="background:#F8FAFC;border-y:1px solid #E5EAF0;">
+            <th style="padding:7px;text-align:left;">Date</th>
+            <th style="padding:7px;text-align:left;">Invoice #</th>
+            <th style="padding:7px;text-align:left;">Patient</th>
+            <th style="padding:7px;text-align:right;">Total</th>
+            <th style="padding:7px;text-align:right;">Paid</th>
+            <th style="padding:7px;text-align:right;">Due</th>
+          </tr>
+        </thead>
+        <tbody>${rows || '<tr><td colspan="6" style="padding:10px;text-align:center;color:#7B8494;">No invoices recorded.</td></tr>'}</tbody>
+      </table>
+
+      <h3 style="font-size:13px;margin:12px 0 6px;">Payment Ledger (${payments.length})</h3>
+      <table style="font-size:11px;">
+        <thead>
+          <tr style="background:#F8FAFC;border-y:1px solid #E5EAF0;">
+            <th style="padding:6px;text-align:left;">Date</th>
+            <th style="padding:6px;text-align:left;">Payment #</th>
+            <th style="padding:6px;text-align:left;">Method</th>
+            <th style="padding:6px;text-align:right;">Amount</th>
+          </tr>
+        </thead>
+        <tbody>${payRows || '<tr><td colspan="4" style="padding:10px;text-align:center;color:#7B8494;">No payments recorded.</td></tr>'}</tbody>
+      </table>
+    </div>
+  `
+  openPrintWindow(`Statement — ${customer.name}`, html, '@page { size: A4; margin: 12mm; }')
+}

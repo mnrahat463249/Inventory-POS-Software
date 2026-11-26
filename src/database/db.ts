@@ -1,0 +1,133 @@
+import Dexie, { type EntityTable } from 'dexie'
+import type {
+  ActivityLog,
+  AppSettings,
+  Batch,
+  Brand,
+  Category,
+  Customer,
+  Doctor,
+  DraftSale,
+  Expense,
+  ExpenseCategory,
+  NotificationItem,
+  Patient,
+  Payment,
+  Prescription,
+  Product,
+  Purchase,
+  PurchaseItem,
+  ReturnRecord,
+  Sale,
+  SaleItem,
+  StaffMember,
+  StockMovement,
+  Supplier,
+} from '@/types'
+
+export class DemoPharmacyDatabase extends Dexie {
+  products!: EntityTable<Product, 'id'>
+  categories!: EntityTable<Category, 'id'>
+  brands!: EntityTable<Brand, 'id'>
+  batches!: EntityTable<Batch, 'id'>
+  stockMovements!: EntityTable<StockMovement, 'id'>
+  sales!: EntityTable<Sale, 'id'>
+  saleItems!: EntityTable<SaleItem, 'id'>
+  draftSales!: EntityTable<DraftSale, 'id'>
+  purchases!: EntityTable<Purchase, 'id'>
+  purchaseItems!: EntityTable<PurchaseItem, 'id'>
+  customers!: EntityTable<Customer, 'id'>
+  patients!: EntityTable<Patient, 'id'>
+  doctors!: EntityTable<Doctor, 'id'>
+  prescriptions!: EntityTable<Prescription, 'id'>
+  suppliers!: EntityTable<Supplier, 'id'>
+  payments!: EntityTable<Payment, 'id'>
+  expenses!: EntityTable<Expense, 'id'>
+  expenseCategories!: EntityTable<ExpenseCategory, 'id'>
+  returns!: EntityTable<ReturnRecord, 'id'>
+  notifications!: EntityTable<NotificationItem, 'id'>
+  staff!: EntityTable<StaffMember, 'id'>
+  activityLogs!: EntityTable<ActivityLog, 'id'>
+  settings!: EntityTable<AppSettings, 'id'>
+
+  constructor() {
+    super('DemoPharmacyManagementDB')
+    this.version(1).stores({
+      products: 'id, sku, barcode, categoryId, brand, status, expiryDate, name',
+      categories: 'id, name, slug',
+      brands: 'id, name',
+      batches: 'id, productId, batchNumber, expiryDate, status, purchaseId',
+      stockMovements: 'id, productId, batchId, type, referenceId, createdAt',
+      sales: 'id, invoiceNumber, customerId, paymentStatus, paymentMethod, status, createdAt',
+      saleItems: 'id, saleId, productId',
+      draftSales: 'id, updatedAt',
+      purchases: 'id, purchaseNumber, supplierId, paymentStatus, stockReceived, purchaseDate, createdAt',
+      purchaseItems: 'id, purchaseId, productId',
+      customers: 'id, name, phone, customerType, isDefaultWalkIn',
+      suppliers: 'id, name, phone',
+      payments: 'id, paymentNumber, entityType, entityId, referenceId, direction, method, createdAt',
+      expenses: 'id, expenseNumber, categoryId, expenseDate, createdAt',
+      expenseCategories: 'id, name',
+      returns: 'id, returnNumber, returnType, referenceId, partyId, createdAt',
+      notifications: 'id, type, severity, read, createdAt',
+      staff: 'id, email, role, status',
+      activityLogs: 'id, staffId, module, createdAt',
+      settings: 'id',
+    })
+
+    // Version 2: Adds separate Patients, Doctors, and Prescriptions tables + expanded Customer/Sale indices
+    this.version(2)
+      .stores({
+        products: 'id, sku, barcode, categoryId, brand, status, expiryDate, name',
+        categories: 'id, name, slug',
+        brands: 'id, name',
+        batches: 'id, productId, batchNumber, expiryDate, status, purchaseId',
+        stockMovements: 'id, productId, batchId, type, referenceId, createdAt',
+        sales:
+          'id, invoiceNumber, customerId, patientId, prescriptionId, doctorId, paymentStatus, paymentMethod, status, createdAt',
+        saleItems: 'id, saleId, productId',
+        draftSales: 'id, updatedAt',
+        purchases:
+          'id, purchaseNumber, supplierId, paymentStatus, stockReceived, purchaseDate, createdAt',
+        purchaseItems: 'id, purchaseId, productId',
+        customers: 'id, customerCode, name, phone, customerType, status, isDefaultWalkIn',
+        patients: 'id, patientCode, name, linkedCustomerId, phone, status',
+        doctors: 'id, doctorCode, name, specialization, phone, status',
+        prescriptions:
+          'id, prescriptionCode, patientId, customerId, doctorId, prescriptionDate, referenceNumber',
+        suppliers: 'id, name, phone',
+        payments:
+          'id, paymentNumber, entityType, entityId, referenceId, direction, method, createdAt',
+        expenses: 'id, expenseNumber, categoryId, expenseDate, createdAt',
+        expenseCategories: 'id, name',
+        returns: 'id, returnNumber, returnType, referenceId, partyId, createdAt',
+        notifications: 'id, type, severity, read, createdAt',
+        staff: 'id, email, role, status',
+        activityLogs: 'id, staffId, module, createdAt',
+        settings: 'id',
+      })
+      .upgrade(async (tx) => {
+        // Backfill customerCode, status, and "Walk-in Customer" display name on existing v1 records
+        const customersTable = tx.table('customers')
+        const existing = await customersTable.toArray()
+        let seq = 1
+        for (const c of existing) {
+          const patch: Record<string, unknown> = {}
+          if (!c.customerCode) {
+            patch.customerCode = c.isDefaultWalkIn
+              ? 'CUS-0000'
+              : `CUS-${String(seq++).padStart(4, '0')}`
+          }
+          if (!c.status) patch.status = 'active'
+          if (c.isDefaultWalkIn && c.name === 'Walk-in') {
+            patch.name = 'Walk-in Customer'
+          }
+          if (Object.keys(patch).length > 0) {
+            await customersTable.update(c.id, patch)
+          }
+        }
+      })
+  }
+}
+
+export const db = new DemoPharmacyDatabase()

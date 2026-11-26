@@ -1,0 +1,174 @@
+import { useLiveQuery } from 'dexie-react-hooks'
+import { repositories, db } from '@/repositories'
+import type { PermissionKey } from '@/types'
+
+export function useProducts() {
+  return useLiveQuery(() => repositories.products.getAll(), []) ?? []
+}
+
+export function useCategories() {
+  return useLiveQuery(() => repositories.categories.getAll(), []) ?? []
+}
+
+export function useBrands() {
+  return useLiveQuery(() => repositories.brands.getAll(), []) ?? []
+}
+
+export function useBatches() {
+  return useLiveQuery(() => repositories.batches.getAll(), []) ?? []
+}
+
+export function useStockMovements() {
+  return (
+    useLiveQuery(
+      () => db.stockMovements.orderBy('createdAt').reverse().toArray(),
+      []
+    ) ?? []
+  )
+}
+
+export function useSales() {
+  return (
+    useLiveQuery(() => db.sales.orderBy('createdAt').reverse().toArray(), []) ??
+    []
+  )
+}
+
+export function useSaleItems(saleId?: string) {
+  return (
+    useLiveQuery(
+      () =>
+        saleId
+          ? db.saleItems.where('saleId').equals(saleId).toArray()
+          : repositories.saleItems.getAll(),
+      [saleId]
+    ) ?? []
+  )
+}
+
+export function useDraftSales() {
+  return (
+    useLiveQuery(
+      () => db.draftSales.orderBy('updatedAt').reverse().toArray(),
+      []
+    ) ?? []
+  )
+}
+
+export function usePurchases() {
+  return (
+    useLiveQuery(
+      () => db.purchases.orderBy('createdAt').reverse().toArray(),
+      []
+    ) ?? []
+  )
+}
+
+export function usePurchaseItems(purchaseId?: string) {
+  return (
+    useLiveQuery(
+      () =>
+        purchaseId
+          ? db.purchaseItems.where('purchaseId').equals(purchaseId).toArray()
+          : repositories.purchaseItems.getAll(),
+      [purchaseId]
+    ) ?? []
+  )
+}
+
+export function useCustomers() {
+  return useLiveQuery(() => repositories.customers.getAll(), []) ?? []
+}
+
+export function usePatients() {
+  return useLiveQuery(() => repositories.patients.getAll(), []) ?? []
+}
+
+export function useDoctors() {
+  return useLiveQuery(() => repositories.doctors.getAll(), []) ?? []
+}
+
+export function usePrescriptions() {
+  return (
+    useLiveQuery(
+      () => db.prescriptions.orderBy('createdAt').reverse().toArray(),
+      []
+    ) ?? []
+  )
+}
+
+export function useSuppliers() {
+  return useLiveQuery(() => repositories.suppliers.getAll(), []) ?? []
+}
+
+export function usePayments() {
+  return (
+    useLiveQuery(
+      () => db.payments.orderBy('createdAt').reverse().toArray(),
+      []
+    ) ?? []
+  )
+}
+
+export function useExpenses() {
+  return (
+    useLiveQuery(
+      () => db.expenses.orderBy('expenseDate').reverse().toArray(),
+      []
+    ) ?? []
+  )
+}
+
+export function useExpenseCategories() {
+  return useLiveQuery(() => repositories.expenseCategories.getAll(), []) ?? []
+}
+
+export function useReturns() {
+  return (
+    useLiveQuery(
+      () => db.returns.orderBy('createdAt').reverse().toArray(),
+      []
+    ) ?? []
+  )
+}
+
+export function useNotifications() {
+  return (
+    useLiveQuery(
+      () => db.notifications.orderBy('createdAt').reverse().toArray(),
+      []
+    ) ?? []
+  )
+}
+
+export function useStaff() {
+  return useLiveQuery(() => repositories.staff.getAll(), []) ?? []
+}
+
+export function useActivityLogs() {
+  return (
+    useLiveQuery(
+      () => db.activityLogs.orderBy('createdAt').reverse().limit(150).toArray(),
+      []
+    ) ?? []
+  )
+}
+
+export function useSettings() {
+  return useLiveQuery(() => repositories.settings.getById('app_settings'), [])
+}
+
+export function useActiveStaff() {
+  const settings = useSettings()
+  const staff = useStaff()
+  const active =
+    staff.find((s) => s.id === settings?.user.activeStaffId) ?? staff[0]
+
+  const hasPermission = (perm: PermissionKey): boolean => {
+    if (!active) return true
+    if (active.role === 'Super Admin' || active.role === 'Admin') return true
+    return active.permissions.includes(perm)
+  }
+
+  return { activeStaff: active, hasPermission }
+}

@@ -1,0 +1,2051 @@
+import { db, repositories } from '@/repositories'
+import { roundMoney } from '@/utils/currency'
+import { isExpiredDate, isExpiringSoonDate } from '@/utils/date'
+import { createMedicineSvg } from '@/utils/image'
+import type {
+  ActivityLog,
+  AppSettings,
+  Batch,
+  Brand,
+  Category,
+  Customer,
+  Doctor,
+  DraftSale,
+  Expense,
+  ExpenseCategory,
+  NotificationItem,
+  Patient,
+  Payment,
+  PaymentMethod,
+  Prescription,
+  Product,
+  Purchase,
+  PurchaseItem,
+  ReturnRecord,
+  Sale,
+  SaleItem,
+  SplitPaymentEntry,
+  StaffMember,
+  StaffRole,
+  StockMovement,
+  StockMovementType,
+  Supplier,
+} from '@/types'
+
+function uid(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+}
+
+async function getActiveActor(): Promise<{ id: string; name: string; role: StaffRole }> {
+  const settings = await repositories.settings.getById('app_settings')
+  const staffId = settings?.user.activeStaffId || 'staff-01'
+  const member = await repositories.staff.getById(staffId)
+  return {
+    id: member?.id || 'staff-01',
+    name: member?.name || 'Dr. Mahmudul Hasan',
+    role: member?.role || 'Super Admin',
+  }
+}
+
+export async function logActivity(module: string, action: string, details: string): Promise<void> {
+  const actor = await getActiveActor()
+  const entry: ActivityLog = {
+    id: uid('log'),
+    staffId: actor.id,
+    staffName: actor.name,
+    staffRole: actor.role,
+    module,
+    action,
+    details,
+    createdAt: new Date().toISOString(),
+  }
+  await repositories.activityLogs.create(entry)
+}
+
+/**
+ * Recomputes a product's total active (non-expired) stock & nearest FEFO expiry/batch.
+ */
+export async function syncProductFromBatches(productId: string): Promise<void> {
+  const product = await repositories.products.getById(productId)
+  if (!product || product.isService) return
+
+  const allBatches = await db.batches.where('productId').equals(productId).toArray()
+  const now = new Date().toISOString()
+
+  let sellableStock = 0
+  let earliestActiveBatch: Batch | null = null
+
+  for (const b of allBatches) {
+    const expired = isExpiredDate(b.expiryDate)
+    if (expired && b.status === 'active') {
+      await db.batches.update(b.id, { status: 'expired', updatedAt: now })
+      b.status = 'expired'
+    } else if (!expired && b.quantity <= 0 && b.status === 'active') {
+      await db.batches.update(b.id, { status: 'depleted', updatedAt: now })
+      b.status = 'depleted'
+    } else if (!expired && b.quantity > 0 && b.status === 'depleted') {
+      await db.batches.update(b.id, { status: 'active', updatedAt: now })
+      b.status = 'active'
+    }
+
+    if (b.status === 'active' && !expired && b.quantity > 0) {
+      sellableStock += b.quantity
+      if (!earliestActiveBatch || b.expiryDate < earliestActiveBatch.expiryDate) {
+        earliestActiveBatch = b
+      }
+    }
+  }
+
+  await repositories.products.update(productId, {
+    stock: sellableStock,
+    batchNumber: earliestActiveBatch?.batchNumber ?? product.batchNumber,
+    expiryDate: earliestActiveBatch?.expiryDate ?? product.expiryDate,
+    updatedAt: now,
+  })
+}
+
+export async function refreshSystemNotifications(): Promise<void> {
+  const [products, batches, settings] = await Promise.all([
+    repositories.products.getAll(),
+    repositories.batches.getAll(),
+    repositories.settings.getById('app_settings'),
+  ])
+
+  const expiryAlertDays = settings?.inventory.expiryAlertDays ?? 90
+  const now = new Date().toISOString()
+  const alerts: NotificationItem[] = []
+
+  for (const p of products) {
+    if (p.isService || p.status !== 'active') continue
+    if (p.stock <= 0) {
+      alerts.push({
+        id: `notif-oos-${p.id}`,
+        type: 'out_of_stock',
+        title: `Out of Stock: ${p.name}`,
+        message: `${p.sku} has 0 sellable units remaining. Restock immediately.`,
+        severity: 'danger',
+        read: false,
+        relatedId: p.id,
+        createdAt: now,
+      })
+    } else if (p.stock <= p.minStock) {
+      alerts.push({
+        id: `notif-low-${p.id}`,
+        type: 'low_stock',
+        title: `Low Stock: ${p.name}`,
+        message: `${p.stock} ${p.unit} remaining (threshold: ${p.minStock}).`,
+        severity: 'warning',
+        read: false,
+        relatedId: p.id,
+        createdAt: now,
+      })
+    }
+  }
+
+  for (const b of batches) {
+    if (b.quantity <= 0) continue
+    if (isExpiredDate(b.expiryDate) || b.status === 'expired') {
+      alerts.push({
+        id: `notif-exp-${b.id}`,
+        type: 'expired',
+        title: `Expired Batch: ${b.productName}`,
+        message: `Batch ${b.batchNumber} (${b.quantity} units) expired on ${b.expiryDate} and is blocked from POS sales.`,
+        severity: 'danger',
+        read: false,
+        relatedId: b.id,
+        createdAt: now,
+      })
+    } else if (isExpiringSoonDate(b.expiryDate, expiryAlertDays)) {
+      alerts.push({
+        id: `notif-soon-${b.id}`,
+        type: 'expiry_warning',
+        title: `Expiring Soon: ${b.productName}`,
+        message: `Batch ${b.batchNumber} (${b.quantity} units) expires on ${b.expiryDate}.`,
+        severity: 'warning',
+        read: false,
+        relatedId: b.id,
+        createdAt: now,
+      })
+    }
+  }
+
+  await db.transaction('rw', db.notifications, async () => {
+    const existing = await db.notifications.toArray()
+    const readMap = new Map(existing.map((n) => [n.id, n.read]))
+    await db.notifications.clear()
+    await db.notifications.bulkPut(
+      alerts.map((a) => ({ ...a, read: readMap.get(a.id) ?? false }))
+    )
+  })
+}
+
+/* ============================================================================
+ * PRODUCT SERVICES
+ * ========================================================================== */
+
+export async function createProduct(
+  input: Omit<Product, 'id' | 'categoryName' | 'createdAt' | 'updatedAt'>
+): Promise<Product> {
+  const now = new Date().toISOString()
+  const cat = await repositories.categories.getById(input.categoryId)
+  const actor = await getActiveActor()
+
+  // Enforce unique SKU
+  const dupSku = await db.products.where('sku').equalsIgnoreCase(input.sku).first()
+  if (dupSku) {
+    throw new Error(`A product with SKU "${input.sku}" already exists.`)
+  }
+
+  const product: Product = {
+    ...input,
+    id: uid('prod'),
+    categoryName: cat?.name || 'General',
+    imageUrl: input.imageUrl || createMedicineSvg('default-rx', input.name, input.genericName),
+    createdAt: now,
+    updatedAt: now,
+  }
+
+  const batch: Batch = {
+    id: uid('batch'),
+    productId: product.id,
+    productName: product.name,
+    sku: product.sku,
+    batchNumber: product.batchNumber,
+    shelfLocation: product.shelfLocation,
+    manufacturingDate: product.manufacturingDate,
+    expiryDate: product.expiryDate,
+    quantity: product.stock,
+    initialQuantity: product.stock,
+    purchasePrice: product.purchasePrice,
+    sellingPrice: product.sellingPrice,
+    status: isExpiredDate(product.expiryDate)
+      ? 'expired'
+      : product.stock > 0
+        ? 'active'
+        : 'depleted',
+    createdAt: now,
+    updatedAt: now,
+  }
+
+  await db.transaction('rw', [db.products, db.batches, db.stockMovements], async () => {
+    await db.products.add(product)
+    if (!product.isService) {
+      await db.batches.add(batch)
+      if (product.stock > 0) {
+        await db.stockMovements.add({
+          id: uid('mov'),
+          productId: product.id,
+          productName: product.name,
+          sku: product.sku,
+          batchId: batch.id,
+          batchNumber: batch.batchNumber,
+          type: 'opening',
+          quantityChange: product.stock,
+          previousStock: 0,
+          newStock: product.stock,
+          unitCost: product.purchasePrice,
+          totalValue: roundMoney(product.stock * product.purchasePrice),
+          referenceType: 'manual',
+          referenceNo: 'OPENING',
+          reason: 'Opening stock created with product',
+          performedBy: actor.name,
+          createdAt: now,
+        })
+      }
+    }
+  })
+
+  if (!product.isService && isExpiredDate(product.expiryDate)) {
+    await syncProductFromBatches(product.id)
+  }
+  await logActivity('Products', 'Created Product', `${product.name} (${product.sku}) — Stock: ${product.stock}`)
+  await refreshSystemNotifications()
+  return product
+}
+
+export async function updateProduct(
+  id: string,
+  patch: Partial<Omit<Product, 'id' | 'createdAt'>>
+): Promise<Product> {
+  const existing = await repositories.products.getById(id)
+  if (!existing) throw new Error('Product not found.')
+
+  const now = new Date().toISOString()
+  let categoryName = existing.categoryName
+  if (patch.categoryId && patch.categoryId !== existing.categoryId) {
+    const cat = await repositories.categories.getById(patch.categoryId)
+    categoryName = cat?.name || existing.categoryName
+  }
+
+  const updated: Product = {
+    ...existing,
+    ...patch,
+    categoryName,
+    updatedAt: now,
+  }
+
+  await repositories.products.upsert(updated)
+
+  // Keep matching primary batch metadata aligned if user edited batch/expiry/price directly
+  const existingBatches = await db.batches.where('productId').equals(id).toArray()
+  if (!updated.isService && existingBatches.length > 0) {
+    const primary = existingBatches.find((b) => b.batchNumber === existing.batchNumber) || existingBatches[0]
+    const stockDelta = (patch.stock ?? existing.stock) - existing.stock
+    const newBatchQty = Math.max(0, primary.quantity + stockDelta)
+
+    await db.batches.update(primary.id, {
+      productName: updated.name,
+      sku: updated.sku,
+      batchNumber: updated.batchNumber,
+      shelfLocation: updated.shelfLocation,
+      manufacturingDate: updated.manufacturingDate,
+      expiryDate: updated.expiryDate,
+      purchasePrice: updated.purchasePrice,
+      sellingPrice: updated.sellingPrice,
+      quantity: newBatchQty,
+      status: isExpiredDate(updated.expiryDate)
+        ? 'expired'
+        : newBatchQty > 0
+          ? 'active'
+          : 'depleted',
+      updatedAt: now,
+    })
+
+    if (stockDelta !== 0) {
+      const actor = await getActiveActor()
+      await db.stockMovements.add({
+        id: uid('mov'),
+        productId: updated.id,
+        productName: updated.name,
+        sku: updated.sku,
+        batchId: primary.id,
+        batchNumber: updated.batchNumber,
+        type: 'adjustment',
+        quantityChange: stockDelta,
+        previousStock: existing.stock,
+        newStock: updated.stock,
+        unitCost: updated.purchasePrice,
+        totalValue: roundMoney(Math.abs(stockDelta) * updated.purchasePrice),
+        referenceType: 'adjustment',
+        referenceNo: 'PROD-EDIT',
+        reason: 'Stock updated from product editor',
+        performedBy: actor.name,
+        createdAt: now,
+      })
+    }
+    await syncProductFromBatches(id)
+  }
+
+  await logActivity('Products', 'Updated Product', `${updated.name} (${updated.sku})`)
+  await refreshSystemNotifications()
+  return (await repositories.products.getById(id)) ?? updated
+}
+
+export async function deleteProduct(id: string): Promise<void> {
+  const existing = await repositories.products.getById(id)
+  if (!existing) return
+  await db.transaction('rw', [db.products, db.batches], async () => {
+    await db.products.delete(id)
+    await db.batches.where('productId').equals(id).delete()
+  })
+  await logActivity('Products', 'Deleted Product', `${existing.name} (${existing.sku})`)
+  await refreshSystemNotifications()
+}
+
+/* ============================================================================
+ * INVENTORY & BATCH SERVICES (FEFO + NEGATIVE STOCK PROTECTION)
+ * ========================================================================== */
+
+export async function recordStockAdjustment(params: {
+  productId: string
+  batchId?: string
+  batchNumber?: string
+  manufacturingDate?: string
+  expiryDate?: string
+  shelfLocation?: string
+  type: StockMovementType
+  quantity: number // always positive magnitude entered by user
+  unitCost?: number
+  reason: string
+}): Promise<void> {
+  const product = await repositories.products.getById(params.productId)
+  if (!product) throw new Error('Product not found.')
+  if (product.isService) throw new Error('Services do not hold physical inventory.')
+  if (params.quantity <= 0) throw new Error('Quantity must be greater than zero.')
+
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+
+  const isInbound =
+    params.type === 'stock_in' ||
+    params.type === 'opening' ||
+    params.type === 'purchase' ||
+    params.type === 'sale_return'
+
+  const delta = isInbound ? params.quantity : -params.quantity
+  const previousStock = product.stock
+
+  if (!isInbound && product.stock + delta < 0) {
+    throw new Error(
+      `Insufficient stock for ${product.name}. Available: ${product.stock}, requested removal: ${params.quantity}. Negative stock is not allowed.`
+    )
+  }
+
+  let targetBatch: Batch | undefined
+  if (params.batchId) {
+    targetBatch = await repositories.batches.getById(params.batchId)
+  }
+
+  if (isInbound) {
+    if (targetBatch) {
+      await db.batches.update(targetBatch.id, {
+        quantity: targetBatch.quantity + params.quantity,
+        status: isExpiredDate(targetBatch.expiryDate) ? 'expired' : 'active',
+        updatedAt: now,
+      })
+    } else {
+      const batchNo = params.batchNumber?.trim() || `${product.sku.slice(0, 3)}-${Date.now().toString().slice(-4)}`
+      const expDate = params.expiryDate || product.expiryDate
+      const mfgDate = params.manufacturingDate || product.manufacturingDate
+      targetBatch = {
+        id: uid('batch'),
+        productId: product.id,
+        productName: product.name,
+        sku: product.sku,
+        batchNumber: batchNo,
+        shelfLocation: params.shelfLocation || product.shelfLocation,
+        manufacturingDate: mfgDate,
+        expiryDate: expDate,
+        quantity: params.quantity,
+        initialQuantity: params.quantity,
+        purchasePrice: params.unitCost ?? product.purchasePrice,
+        sellingPrice: product.sellingPrice,
+        status: isExpiredDate(expDate) ? 'expired' : 'active',
+        createdAt: now,
+        updatedAt: now,
+      }
+      await db.batches.add(targetBatch)
+    }
+  } else {
+    // Outbound: deduct from specific batch or FEFO active batches
+    if (targetBatch) {
+      if (targetBatch.quantity < params.quantity) {
+        throw new Error(
+          `Batch ${targetBatch.batchNumber} only has ${targetBatch.quantity} units available.`
+        )
+      }
+      const nextQty = targetBatch.quantity - params.quantity
+      await db.batches.update(targetBatch.id, {
+        quantity: nextQty,
+        status:
+          params.type === 'damaged' && nextQty === 0
+            ? 'damaged'
+            : params.type === 'expired' && nextQty === 0
+              ? 'expired'
+              : nextQty === 0
+                ? 'depleted'
+                : targetBatch.status,
+        updatedAt: now,
+      })
+    } else {
+      const batches = (await db.batches.where('productId').equals(product.id).toArray())
+        .filter((b) => b.quantity > 0)
+        .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate))
+
+      let remaining = params.quantity
+      for (const b of batches) {
+        if (remaining <= 0) break
+        const take = Math.min(b.quantity, remaining)
+        const nextQty = b.quantity - take
+        await db.batches.update(b.id, {
+          quantity: nextQty,
+          status: nextQty === 0 ? (params.type === 'damaged' ? 'damaged' : 'depleted') : b.status,
+          updatedAt: now,
+        })
+        if (!targetBatch) targetBatch = b
+        remaining -= take
+      }
+      if (remaining > 0) {
+        throw new Error(`Not enough batch quantity to deduct ${params.quantity} units.`)
+      }
+    }
+  }
+
+  await syncProductFromBatches(product.id)
+  const updatedProduct = await repositories.products.getById(product.id)
+
+  await db.stockMovements.add({
+    id: uid('mov'),
+    productId: product.id,
+    productName: product.name,
+    sku: product.sku,
+    batchId: targetBatch?.id,
+    batchNumber: targetBatch?.batchNumber,
+    type: params.type,
+    quantityChange: delta,
+    previousStock,
+    newStock: updatedProduct?.stock ?? Math.max(0, previousStock + delta),
+    unitCost: params.unitCost ?? product.purchasePrice,
+    totalValue: roundMoney(params.quantity * (params.unitCost ?? product.purchasePrice)),
+    referenceType: 'adjustment',
+    referenceNo: params.type.toUpperCase(),
+    reason: params.reason,
+    performedBy: actor.name,
+    createdAt: now,
+  })
+
+  await logActivity(
+    'Inventory',
+    `Stock ${params.type.replace('_', ' ')}`,
+    `${product.name}: ${delta > 0 ? '+' : ''}${delta} ${product.unit} (${params.reason})`
+  )
+  await refreshSystemNotifications()
+}
+
+/**
+ * Computes FEFO batch allocation for a product without mutating state.
+ * Blocks expired products/batches when blockExpired is enabled.
+ */
+export async function computeFefoAllocation(
+  productId: string,
+  requestedQty: number,
+  blockExpired = true
+): Promise<{
+  allocations: { batchId: string; batchNumber: string; expiryDate: string; quantity: number }[]
+  availableSellable: number
+}> {
+  const product = await repositories.products.getById(productId)
+  if (!product) throw new Error('Product not found.')
+  if (product.isService) {
+    return {
+      allocations: [
+        {
+          batchId: 'service',
+          batchNumber: product.batchNumber || 'SVC',
+          expiryDate: product.expiryDate,
+          quantity: requestedQty,
+        },
+      ],
+      availableSellable: 999999,
+    }
+  }
+
+  const allBatches = await db.batches.where('productId').equals(productId).toArray()
+  const eligible = allBatches
+    .filter((b) => {
+      if (b.quantity <= 0) return false
+      if (b.status === 'damaged') return false
+      if (blockExpired && (isExpiredDate(b.expiryDate) || b.status === 'expired')) return false
+      return true
+    })
+    .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate)) // FEFO: First Expired, First Out
+
+  const availableSellable = eligible.reduce((sum, b) => sum + b.quantity, 0)
+  if (availableSellable < requestedQty) {
+    const expiredStock = allBatches
+      .filter((b) => b.quantity > 0 && (isExpiredDate(b.expiryDate) || b.status === 'expired'))
+      .reduce((sum, b) => sum + b.quantity, 0)
+    if (availableSellable === 0 && expiredStock > 0) {
+      throw new Error(
+        `"${product.name}" cannot be sold because all remaining batches (${expiredStock} units) are expired.`
+      )
+    }
+    throw new Error(
+      `Insufficient non-expired stock for "${product.name}". Available: ${availableSellable}, Requested: ${requestedQty}.`
+    )
+  }
+
+  const allocations: { batchId: string; batchNumber: string; expiryDate: string; quantity: number }[] = []
+  let remaining = requestedQty
+  for (const batch of eligible) {
+    if (remaining <= 0) break
+    const take = Math.min(batch.quantity, remaining)
+    allocations.push({
+      batchId: batch.id,
+      batchNumber: batch.batchNumber,
+      expiryDate: batch.expiryDate,
+      quantity: take,
+    })
+    remaining -= take
+  }
+
+  return { allocations, availableSellable }
+}
+
+/* ============================================================================
+ * POS CHECKOUT & SALES SERVICES
+ * ========================================================================== */
+
+export interface CheckoutPayload {
+  customerId: string
+  patientId?: string | null
+  prescriptionId?: string | null
+  doctorId?: string | null
+  prescriptionRef?: string
+  doctorName?: string
+  items: { productId: string; quantity: number }[]
+  discountType: 'fixed' | 'percent'
+  discountValue: number
+  insuranceProvider?: string
+  insuranceAmount: number
+  deliveryCharge: number
+  vatRate: number
+  paymentMethod: PaymentMethod
+  paidAmount: number
+  splitPayments?: SplitPaymentEntry[]
+  transactionRef?: string
+  notes?: string
+}
+
+export async function completePosCheckout(
+  payload: CheckoutPayload
+): Promise<{ sale: Sale; items: SaleItem[] }> {
+  if (!payload.items.length) {
+    throw new Error('Cart is empty. Add at least one product to checkout.')
+  }
+
+  const [settings, customer, patient, doctor, actor, existingSalesCount] = await Promise.all([
+    repositories.settings.getById('app_settings'),
+    repositories.customers.getById(payload.customerId),
+    payload.patientId ? repositories.patients.getById(payload.patientId) : Promise.resolve(undefined),
+    payload.doctorId ? repositories.doctors.getById(payload.doctorId) : Promise.resolve(undefined),
+    getActiveActor(),
+    repositories.sales.count(),
+  ])
+
+  const blockExpired = settings?.inventory.blockExpiredSales ?? true
+  const invoicePrefix = settings?.store.invoicePrefix || 'INV'
+  const now = new Date().toISOString()
+  const year = new Date().getFullYear()
+  const invoiceNumber = `${invoicePrefix}-${year}-${String(1001 + existingSalesCount).padStart(4, '0')}`
+  const saleId = uid('sale')
+
+  // Validate stock & pre-compute FEFO allocations for every line item
+  const preparedLines: {
+    product: Product
+    quantity: number
+    allocations: { batchId: string; batchNumber: string; expiryDate: string; quantity: number }[]
+  }[] = []
+
+  let subtotal = 0
+  for (const item of payload.items) {
+    const product = await repositories.products.getById(item.productId)
+    if (!product) throw new Error('One of the cart products no longer exists.')
+    if (item.quantity <= 0) throw new Error(`Invalid quantity for ${product.name}.`)
+
+    const { allocations } = await computeFefoAllocation(product.id, item.quantity, blockExpired)
+    preparedLines.push({ product, quantity: item.quantity, allocations })
+    subtotal = roundMoney(subtotal + product.sellingPrice * item.quantity)
+  }
+
+  const discountAmount =
+    payload.discountType === 'percent'
+      ? roundMoney((subtotal * Math.min(100, Math.max(0, payload.discountValue))) / 100)
+      : roundMoney(Math.min(subtotal, Math.max(0, payload.discountValue)))
+
+  const insuranceAmount = roundMoney(
+    Math.min(Math.max(0, subtotal - discountAmount), Math.max(0, payload.insuranceAmount))
+  )
+  const taxableAmount = roundMoney(Math.max(0, subtotal - discountAmount - insuranceAmount))
+  const vatRate = Math.max(0, payload.vatRate)
+  const vatAmount = roundMoney((taxableAmount * vatRate) / 100)
+  const deliveryCharge = roundMoney(Math.max(0, payload.deliveryCharge))
+  const grandTotal = roundMoney(taxableAmount + vatAmount + deliveryCharge)
+
+  const paidAmount = roundMoney(Math.max(0, payload.paidAmount))
+  const effectivePaid = Math.min(paidAmount, grandTotal)
+  const dueAmount = roundMoney(Math.max(0, grandTotal - effectivePaid))
+  const changeAmount = roundMoney(Math.max(0, paidAmount - grandTotal))
+
+  if (dueAmount > 0 && customer?.isDefaultWalkIn) {
+    throw new Error(
+      'Walk-in customers cannot carry a due balance. Collect full payment or select a registered customer.'
+    )
+  }
+
+  const paymentStatus =
+    dueAmount <= 0 ? 'paid' : effectivePaid > 0 ? 'partial' : 'due'
+
+  const sale: Sale = {
+    id: saleId,
+    invoiceNumber,
+    customerId: customer?.id || 'cust-walkin',
+    customerName: customer?.name || 'Walk-in Customer',
+    customerPhone: customer?.phone,
+    patientId: patient?.id || undefined,
+    patientName: patient?.name || undefined,
+    prescriptionId: payload.prescriptionId || undefined,
+    prescriptionRef: payload.prescriptionRef?.trim() || undefined,
+    doctorId: doctor?.id || payload.doctorId || undefined,
+    doctorName: payload.doctorName?.trim() || doctor?.name || undefined,
+    itemsCount: payload.items.reduce((sum, i) => sum + i.quantity, 0),
+    subtotal,
+    discountType: payload.discountType,
+    discountValue: payload.discountValue,
+    discountAmount,
+    insuranceProvider: payload.insuranceProvider?.trim() || undefined,
+    insuranceAmount,
+    deliveryCharge,
+    vatRate,
+    vatAmount,
+    grandTotal,
+    paidAmount: effectivePaid,
+    dueAmount,
+    changeAmount,
+    paymentMethod: payload.paymentMethod,
+    splitPayments: payload.splitPayments,
+    transactionRef: payload.transactionRef?.trim() || undefined,
+    paymentStatus,
+    status: 'completed',
+    notes: payload.notes?.trim() || undefined,
+    cashierId: actor.id,
+    cashierName: actor.name,
+    createdAt: now,
+  }
+
+  const saleItems: SaleItem[] = preparedLines.map(({ product, quantity, allocations }) => {
+    const lineSubtotal = roundMoney(product.sellingPrice * quantity)
+    const lineVat = roundMoney((lineSubtotal * vatRate) / 100)
+    return {
+      id: uid('si'),
+      saleId,
+      productId: product.id,
+      productName: product.name,
+      genericName: product.genericName,
+      sku: product.sku,
+      unit: product.unit,
+      quantity,
+      unitPrice: product.sellingPrice,
+      purchasePrice: product.purchasePrice,
+      discountAmount: 0,
+      vatRate,
+      vatAmount: lineVat,
+      lineTotal: lineSubtotal,
+      batchAllocations: allocations,
+      returnedQuantity: 0,
+    }
+  })
+
+  await db.transaction(
+    'rw',
+    [db.sales, db.saleItems, db.batches, db.products, db.stockMovements, db.customers, db.payments],
+    async () => {
+      await db.sales.add(sale)
+      await db.saleItems.bulkAdd(saleItems)
+
+      // Deduct stock per FEFO batch allocation
+      for (const { product, quantity, allocations } of preparedLines) {
+        if (product.isService) continue
+        const prevStock = product.stock
+        for (const alloc of allocations) {
+          const batch = await db.batches.get(alloc.batchId)
+          if (!batch) continue
+          const nextQty = Math.max(0, batch.quantity - alloc.quantity)
+          await db.batches.update(batch.id, {
+            quantity: nextQty,
+            status: nextQty === 0 ? 'depleted' : 'active',
+            updatedAt: now,
+          })
+        }
+        const nextStock = Math.max(0, prevStock - quantity)
+        await db.stockMovements.add({
+          id: uid('mov'),
+          productId: product.id,
+          productName: product.name,
+          sku: product.sku,
+          batchId: allocations[0]?.batchId,
+          batchNumber: allocations.map((a) => a.batchNumber).join(', '),
+          type: 'sale',
+          quantityChange: -quantity,
+          previousStock: prevStock,
+          newStock: nextStock,
+          unitCost: product.purchasePrice,
+          totalValue: roundMoney(quantity * product.purchasePrice),
+          referenceType: 'sale',
+          referenceId: saleId,
+          referenceNo: invoiceNumber,
+          reason: `POS Sale ${invoiceNumber}`,
+          performedBy: actor.name,
+          createdAt: now,
+        })
+      }
+
+      // Update customer ledger & stats
+      if (customer) {
+        await db.customers.update(customer.id, {
+          outstandingBalance: roundMoney(customer.outstandingBalance + dueAmount),
+          totalPurchases: roundMoney(customer.totalPurchases + grandTotal),
+          totalOrders: customer.totalOrders + 1,
+          updatedAt: now,
+        })
+      }
+
+      // Record payment entry/entries
+      const existingPayCount = await db.payments.count()
+      if (payload.paymentMethod === 'split' && payload.splitPayments?.length) {
+        let idx = 1
+        for (const sp of payload.splitPayments) {
+          if (sp.amount <= 0) continue
+          await db.payments.add({
+            id: uid('pay'),
+            paymentNumber: `PAY-${year}-${String(existingPayCount + idx).padStart(4, '0')}`,
+            entityType: 'sale',
+            entityId: sale.customerId,
+            entityName: sale.customerName,
+            referenceId: saleId,
+            referenceNo: invoiceNumber,
+            direction: 'in',
+            amount: roundMoney(sp.amount),
+            method: sp.method,
+            transactionRef: sp.transactionRef,
+            notes: `Split payment for ${invoiceNumber}`,
+            recordedBy: actor.name,
+            createdAt: now,
+          })
+          idx++
+        }
+      } else if (effectivePaid > 0) {
+        await db.payments.add({
+          id: uid('pay'),
+          paymentNumber: `PAY-${year}-${String(existingPayCount + 1).padStart(4, '0')}`,
+          entityType: 'sale',
+          entityId: sale.customerId,
+          entityName: sale.customerName,
+          referenceId: saleId,
+          referenceNo: invoiceNumber,
+          direction: 'in',
+          amount: effectivePaid,
+          method: payload.paymentMethod,
+          transactionRef: payload.transactionRef,
+          notes: `POS Payment for ${invoiceNumber}`,
+          recordedBy: actor.name,
+          createdAt: now,
+        })
+      }
+    }
+  )
+
+  for (const { product } of preparedLines) {
+    if (!product.isService) {
+      await syncProductFromBatches(product.id)
+    }
+  }
+
+  await logActivity(
+    'POS',
+    'Completed Sale',
+    `Invoice ${invoiceNumber} for ${sale.customerName} — Total ৳ ${sale.grandTotal.toFixed(2)} (${sale.paymentMethod})`
+  )
+  await refreshSystemNotifications()
+
+  return { sale, items: saleItems }
+}
+
+export async function processSaleReturn(params: {
+  saleId: string
+  items: { saleItemId: string; quantity: number }[]
+  refundMethod: Exclude<PaymentMethod, 'split'>
+  reason: string
+}): Promise<ReturnRecord> {
+  const sale = await repositories.sales.getById(params.saleId)
+  if (!sale) throw new Error('Sale invoice not found.')
+  const saleItems = await db.saleItems.where('saleId').equals(params.saleId).toArray()
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+
+  const validLines = params.items.filter((i) => i.quantity > 0)
+  if (!validLines.length) throw new Error('Select at least one item quantity to return.')
+
+  let totalRefund = 0
+  const returnItems: ReturnRecord['items'] = []
+  const affectedProductIds = new Set<string>()
+
+  for (const req of validLines) {
+    const si = saleItems.find((x) => x.id === req.saleItemId)
+    if (!si) continue
+    const returnable = si.quantity - si.returnedQuantity
+    if (req.quantity > returnable) {
+      throw new Error(`Cannot return more than ${returnable} units of ${si.productName}.`)
+    }
+    const lineRefund = roundMoney(req.quantity * si.unitPrice * (1 + si.vatRate / 100))
+    totalRefund = roundMoney(totalRefund + lineRefund)
+    returnItems.push({
+      productId: si.productId,
+      productName: si.productName,
+      sku: si.sku,
+      batchNumber: si.batchAllocations[0]?.batchNumber,
+      quantity: req.quantity,
+      unitAmount: si.unitPrice,
+      lineTotal: lineRefund,
+    })
+    affectedProductIds.add(si.productId)
+  }
+
+  const existingRetCount = await repositories.returns.count()
+  const returnRecord: ReturnRecord = {
+    id: uid('ret'),
+    returnNumber: `SRT-${new Date().getFullYear()}-${String(existingRetCount + 1).padStart(4, '0')}`,
+    returnType: 'sale_return',
+    referenceId: sale.id,
+    referenceNo: sale.invoiceNumber,
+    partyId: sale.customerId,
+    partyName: sale.customerName,
+    items: returnItems,
+    totalAmount: totalRefund,
+    refundMethod: params.refundMethod,
+    reason: params.reason || 'Customer sales return',
+    processedBy: actor.name,
+    createdAt: now,
+  }
+
+  await db.transaction(
+    'rw',
+    [db.returns, db.sales, db.saleItems, db.batches, db.products, db.stockMovements, db.customers, db.payments],
+    async () => {
+      await db.returns.add(returnRecord)
+
+      for (const req of validLines) {
+        const si = saleItems.find((x) => x.id === req.saleItemId)
+        if (!si) continue
+        await db.saleItems.update(si.id, {
+          returnedQuantity: si.returnedQuantity + req.quantity,
+        })
+
+        const prod = await db.products.get(si.productId)
+        if (prod && !prod.isService) {
+          const targetBatchId = si.batchAllocations[0]?.batchId
+          const batch = targetBatchId ? await db.batches.get(targetBatchId) : undefined
+          if (batch) {
+            await db.batches.update(batch.id, {
+              quantity: batch.quantity + req.quantity,
+              status: isExpiredDate(batch.expiryDate) ? 'expired' : 'active',
+              updatedAt: now,
+            })
+          }
+          await db.stockMovements.add({
+            id: uid('mov'),
+            productId: prod.id,
+            productName: prod.name,
+            sku: prod.sku,
+            batchId: batch?.id,
+            batchNumber: batch?.batchNumber,
+            type: 'sale_return',
+            quantityChange: req.quantity,
+            previousStock: prod.stock,
+            newStock: prod.stock + req.quantity,
+            unitCost: prod.purchasePrice,
+            totalValue: roundMoney(req.quantity * prod.purchasePrice),
+            referenceType: 'return',
+            referenceId: returnRecord.id,
+            referenceNo: returnRecord.returnNumber,
+            reason: `Sales Return (${sale.invoiceNumber}): ${params.reason}`,
+            performedBy: actor.name,
+            createdAt: now,
+          })
+        }
+      }
+
+      const refreshedItems = await db.saleItems.where('saleId').equals(sale.id).toArray()
+      const allReturned = refreshedItems.every((i) => i.returnedQuantity >= i.quantity)
+      await db.sales.update(sale.id, {
+        status: allReturned ? 'returned' : 'partial_return',
+        paymentStatus: allReturned ? 'refunded' : sale.paymentStatus,
+      })
+
+      const cust = await db.customers.get(sale.customerId)
+      if (cust && cust.outstandingBalance > 0) {
+        const creditApplied = Math.min(cust.outstandingBalance, totalRefund)
+        await db.customers.update(cust.id, {
+          outstandingBalance: roundMoney(cust.outstandingBalance - creditApplied),
+          updatedAt: now,
+        })
+      }
+
+      const payCount = await db.payments.count()
+      await db.payments.add({
+        id: uid('pay'),
+        paymentNumber: `REF-${new Date().getFullYear()}-${String(payCount + 1).padStart(4, '0')}`,
+        entityType: 'refund',
+        entityId: sale.customerId,
+        entityName: sale.customerName,
+        referenceId: sale.id,
+        referenceNo: returnRecord.returnNumber,
+        direction: 'out',
+        amount: totalRefund,
+        method: params.refundMethod,
+        notes: `Refund for ${sale.invoiceNumber}: ${params.reason}`,
+        recordedBy: actor.name,
+        createdAt: now,
+      })
+    }
+  )
+
+  for (const pid of affectedProductIds) {
+    await syncProductFromBatches(pid)
+  }
+
+  await logActivity('Sales', 'Processed Sales Return', `${returnRecord.returnNumber} for ${sale.invoiceNumber} — ৳ ${totalRefund.toFixed(2)}`)
+  await refreshSystemNotifications()
+  return returnRecord
+}
+
+/* ============================================================================
+ * DRAFT SALES
+ * ========================================================================== */
+
+export async function saveDraftSale(draft: Omit<DraftSale, 'id' | 'createdAt' | 'updatedAt'>): Promise<DraftSale> {
+  const now = new Date().toISOString()
+  const record: DraftSale = {
+    ...draft,
+    id: uid('draft'),
+    createdAt: now,
+    updatedAt: now,
+  }
+  await repositories.draftSales.create(record)
+  return record
+}
+
+export async function deleteDraftSale(id: string): Promise<void> {
+  await repositories.draftSales.delete(id)
+}
+
+/* ============================================================================
+ * PURCHASE MANAGEMENT (WITH DUPLICATE RECEIVE PROTECTION)
+ * ========================================================================== */
+
+export interface CreatePurchasePayload {
+  supplierId: string
+  supplierInvoiceNo: string
+  purchaseDate: string
+  items: {
+    productId: string
+    batchNumber: string
+    manufacturingDate: string
+    expiryDate: string
+    quantity: number
+    unitCost: number
+    sellingPrice: number
+  }[]
+  discountAmount: number
+  vatAmount: number
+  shippingCost: number
+  paidAmount: number
+  paymentMethod: Exclude<PaymentMethod, 'split'>
+  receiveImmediately: boolean
+  notes?: string
+}
+
+export async function createPurchase(payload: CreatePurchasePayload): Promise<Purchase> {
+  if (!payload.items.length) throw new Error('Add at least one item to the purchase order.')
+
+  const [supplier, settings, actor, existingCount] = await Promise.all([
+    repositories.suppliers.getById(payload.supplierId),
+    repositories.settings.getById('app_settings'),
+    getActiveActor(),
+    repositories.purchases.count(),
+  ])
+  if (!supplier) throw new Error('Selected supplier not found.')
+
+  const now = new Date().toISOString()
+  const prefix = settings?.store.purchasePrefix || 'PUR'
+  const year = new Date().getFullYear()
+  const purchaseNumber = `${prefix}-${year}-${String(existingCount + 1).padStart(4, '0')}`
+  const purchaseId = uid('pur')
+
+  let subtotal = 0
+  const purchaseItems: PurchaseItem[] = []
+  for (const item of payload.items) {
+    const product = await repositories.products.getById(item.productId)
+    if (!product) throw new Error('Product in purchase order not found.')
+    if (item.quantity <= 0) throw new Error(`Quantity must be positive for ${product.name}.`)
+    const lineTotal = roundMoney(item.quantity * item.unitCost)
+    subtotal = roundMoney(subtotal + lineTotal)
+    purchaseItems.push({
+      id: uid('pi'),
+      purchaseId,
+      productId: product.id,
+      productName: product.name,
+      sku: product.sku,
+      batchNumber: item.batchNumber.trim(),
+      manufacturingDate: item.manufacturingDate,
+      expiryDate: item.expiryDate,
+      quantity: item.quantity,
+      unitCost: item.unitCost,
+      sellingPrice: item.sellingPrice,
+      discountAmount: 0,
+      vatAmount: 0,
+      lineTotal,
+      returnedQuantity: 0,
+    })
+  }
+
+  const grandTotal = roundMoney(
+    Math.max(0, subtotal - payload.discountAmount + payload.vatAmount + payload.shippingCost)
+  )
+  const paidAmount = roundMoney(Math.min(grandTotal, Math.max(0, payload.paidAmount)))
+  const dueAmount = roundMoney(Math.max(0, grandTotal - paidAmount))
+  const paymentStatus = dueAmount <= 0 ? 'paid' : paidAmount > 0 ? 'partial' : 'due'
+
+  const purchase: Purchase = {
+    id: purchaseId,
+    purchaseNumber,
+    supplierInvoiceNo: payload.supplierInvoiceNo.trim() || purchaseNumber,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: payload.purchaseDate,
+    itemsCount: purchaseItems.reduce((sum, i) => sum + i.quantity, 0),
+    subtotal,
+    discountAmount: roundMoney(payload.discountAmount),
+    vatAmount: roundMoney(payload.vatAmount),
+    shippingCost: roundMoney(payload.shippingCost),
+    grandTotal,
+    paidAmount,
+    dueAmount,
+    paymentMethod: payload.paymentMethod,
+    paymentStatus,
+    stockReceived: false,
+    status: 'pending',
+    notes: payload.notes?.trim() || undefined,
+    createdBy: actor.name,
+    createdAt: now,
+  }
+
+  await db.transaction(
+    'rw',
+    [db.purchases, db.purchaseItems, db.suppliers, db.payments],
+    async () => {
+      await db.purchases.add(purchase)
+      await db.purchaseItems.bulkAdd(purchaseItems)
+      await db.suppliers.update(supplier.id, {
+        outstandingDue: roundMoney(supplier.outstandingDue + dueAmount),
+        totalSupplied: roundMoney(supplier.totalSupplied + grandTotal),
+        totalOrders: supplier.totalOrders + 1,
+        updatedAt: now,
+      })
+      if (paidAmount > 0) {
+        const payCount = await db.payments.count()
+        await db.payments.add({
+          id: uid('pay'),
+          paymentNumber: `PAY-${year}-${String(payCount + 1).padStart(4, '0')}`,
+          entityType: 'purchase',
+          entityId: supplier.id,
+          entityName: supplier.name,
+          referenceId: purchaseId,
+          referenceNo: purchaseNumber,
+          direction: 'out',
+          amount: paidAmount,
+          method: payload.paymentMethod,
+          notes: `Purchase payment for ${purchaseNumber}`,
+          recordedBy: actor.name,
+          createdAt: now,
+        })
+      }
+    }
+  )
+
+  if (payload.receiveImmediately) {
+    await receivePurchaseStock(purchaseId)
+  }
+
+  await logActivity(
+    'Purchases',
+    'Created Purchase',
+    `${purchaseNumber} from ${supplier.name} — Total ৳ ${grandTotal.toFixed(2)}`
+  )
+  return (await repositories.purchases.getById(purchaseId)) ?? purchase
+}
+
+export async function receivePurchaseStock(purchaseId: string): Promise<void> {
+  const purchase = await repositories.purchases.getById(purchaseId)
+  if (!purchase) throw new Error('Purchase record not found.')
+  if (purchase.stockReceived) {
+    throw new Error(`Stock for purchase ${purchase.purchaseNumber} has already been received. Duplicate receiving is blocked.`)
+  }
+
+  const items = await db.purchaseItems.where('purchaseId').equals(purchaseId).toArray()
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+
+  await db.transaction(
+    'rw',
+    [db.purchases, db.batches, db.products, db.stockMovements],
+    async () => {
+      // Double-check inside atomic transaction to prevent race duplicates
+      const freshPurchase = await db.purchases.get(purchaseId)
+      if (!freshPurchase || freshPurchase.stockReceived) {
+        throw new Error('Duplicate stock receiving prevented.')
+      }
+
+      for (const item of items) {
+        const product = await db.products.get(item.productId)
+        if (!product || product.isService) continue
+
+        // Match existing batch with same product + batchNumber + expiryDate or create new batch
+        const existingBatches = await db.batches.where('productId').equals(product.id).toArray()
+        const matchingBatch = existingBatches.find(
+          (b) => b.batchNumber === item.batchNumber && b.expiryDate === item.expiryDate
+        )
+
+        let batchId: string
+        if (matchingBatch) {
+          batchId = matchingBatch.id
+          await db.batches.update(matchingBatch.id, {
+            quantity: matchingBatch.quantity + item.quantity,
+            initialQuantity: matchingBatch.initialQuantity + item.quantity,
+            purchasePrice: item.unitCost,
+            sellingPrice: item.sellingPrice,
+            status: isExpiredDate(item.expiryDate) ? 'expired' : 'active',
+            updatedAt: now,
+          })
+        } else {
+          batchId = uid('batch')
+          await db.batches.add({
+            id: batchId,
+            productId: product.id,
+            productName: product.name,
+            sku: product.sku,
+            batchNumber: item.batchNumber,
+            shelfLocation: product.shelfLocation,
+            manufacturingDate: item.manufacturingDate,
+            expiryDate: item.expiryDate,
+            quantity: item.quantity,
+            initialQuantity: item.quantity,
+            purchasePrice: item.unitCost,
+            sellingPrice: item.sellingPrice,
+            supplierId: purchase.supplierId,
+            purchaseId: purchase.id,
+            status: isExpiredDate(item.expiryDate) ? 'expired' : 'active',
+            createdAt: now,
+            updatedAt: now,
+          })
+        }
+
+        await db.products.update(product.id, {
+          purchasePrice: item.unitCost,
+          sellingPrice: item.sellingPrice,
+          updatedAt: now,
+        })
+
+        await db.stockMovements.add({
+          id: uid('mov'),
+          productId: product.id,
+          productName: product.name,
+          sku: product.sku,
+          batchId,
+          batchNumber: item.batchNumber,
+          type: 'purchase',
+          quantityChange: item.quantity,
+          previousStock: product.stock,
+          newStock: product.stock + item.quantity,
+          unitCost: item.unitCost,
+          totalValue: roundMoney(item.quantity * item.unitCost),
+          referenceType: 'purchase',
+          referenceId: purchase.id,
+          referenceNo: purchase.purchaseNumber,
+          reason: `Stock received from ${purchase.supplierName}`,
+          performedBy: actor.name,
+          createdAt: now,
+        })
+      }
+
+      await db.purchases.update(purchaseId, {
+        stockReceived: true,
+        receivedAt: now,
+        status: 'received',
+      })
+    }
+  )
+
+  for (const item of items) {
+    await syncProductFromBatches(item.productId)
+  }
+
+  await logActivity('Purchases', 'Received Stock', `Inventory updated for ${purchase.purchaseNumber}`)
+  await refreshSystemNotifications()
+}
+
+export async function processPurchaseReturn(params: {
+  purchaseId: string
+  items: { purchaseItemId: string; quantity: number }[]
+  refundMethod: Exclude<PaymentMethod, 'split'>
+  reason: string
+}): Promise<ReturnRecord> {
+  const purchase = await repositories.purchases.getById(params.purchaseId)
+  if (!purchase) throw new Error('Purchase not found.')
+  if (!purchase.stockReceived) throw new Error('Cannot return stock for an unreceived purchase.')
+
+  const pItems = await db.purchaseItems.where('purchaseId').equals(params.purchaseId).toArray()
+  const validLines = params.items.filter((i) => i.quantity > 0)
+  if (!validLines.length) throw new Error('Enter at least one quantity to return.')
+
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+
+  let totalAmount = 0
+  const returnItems: ReturnRecord['items'] = []
+  const affectedProducts = new Set<string>()
+
+  for (const req of validLines) {
+    const pi = pItems.find((x) => x.id === req.purchaseItemId)
+    if (!pi) continue
+    const returnable = pi.quantity - pi.returnedQuantity
+    if (req.quantity > returnable) {
+      throw new Error(`Cannot return more than ${returnable} units of ${pi.productName}.`)
+    }
+    const prod = await repositories.products.getById(pi.productId)
+    if (prod && prod.stock < req.quantity) {
+      throw new Error(`Only ${prod.stock} units of ${pi.productName} remain in stock.`)
+    }
+    const lineTotal = roundMoney(req.quantity * pi.unitCost)
+    totalAmount = roundMoney(totalAmount + lineTotal)
+    returnItems.push({
+      productId: pi.productId,
+      productName: pi.productName,
+      sku: pi.sku,
+      batchNumber: pi.batchNumber,
+      quantity: req.quantity,
+      unitAmount: pi.unitCost,
+      lineTotal,
+    })
+    affectedProducts.add(pi.productId)
+  }
+
+  const retCount = await repositories.returns.count()
+  const returnRecord: ReturnRecord = {
+    id: uid('ret'),
+    returnNumber: `PRT-${new Date().getFullYear()}-${String(retCount + 1).padStart(4, '0')}`,
+    returnType: 'purchase_return',
+    referenceId: purchase.id,
+    referenceNo: purchase.purchaseNumber,
+    partyId: purchase.supplierId,
+    partyName: purchase.supplierName,
+    items: returnItems,
+    totalAmount,
+    refundMethod: params.refundMethod,
+    reason: params.reason || 'Supplier purchase return',
+    processedBy: actor.name,
+    createdAt: now,
+  }
+
+  await db.transaction(
+    'rw',
+    [db.returns, db.purchases, db.purchaseItems, db.batches, db.products, db.stockMovements, db.suppliers, db.payments],
+    async () => {
+      await db.returns.add(returnRecord)
+
+      for (const req of validLines) {
+        const pi = pItems.find((x) => x.id === req.purchaseItemId)
+        if (!pi) continue
+        await db.purchaseItems.update(pi.id, {
+          returnedQuantity: pi.returnedQuantity + req.quantity,
+        })
+
+        const prod = await db.products.get(pi.productId)
+        if (prod && !prod.isService) {
+          const batches = await db.batches.where('productId').equals(prod.id).toArray()
+          const target = batches.find((b) => b.batchNumber === pi.batchNumber && b.quantity >= req.quantity) ||
+            batches.find((b) => b.quantity >= req.quantity)
+          if (target) {
+            const nextQty = Math.max(0, target.quantity - req.quantity)
+            await db.batches.update(target.id, {
+              quantity: nextQty,
+              status: nextQty === 0 ? 'depleted' : target.status,
+              updatedAt: now,
+            })
+          }
+          await db.stockMovements.add({
+            id: uid('mov'),
+            productId: prod.id,
+            productName: prod.name,
+            sku: prod.sku,
+            batchId: target?.id,
+            batchNumber: pi.batchNumber,
+            type: 'purchase_return',
+            quantityChange: -req.quantity,
+            previousStock: prod.stock,
+            newStock: Math.max(0, prod.stock - req.quantity),
+            unitCost: pi.unitCost,
+            totalValue: roundMoney(req.quantity * pi.unitCost),
+            referenceType: 'return',
+            referenceId: returnRecord.id,
+            referenceNo: returnRecord.returnNumber,
+            reason: `Purchase Return (${purchase.purchaseNumber}): ${params.reason}`,
+            performedBy: actor.name,
+            createdAt: now,
+          })
+        }
+      }
+
+      const refreshed = await db.purchaseItems.where('purchaseId').equals(purchase.id).toArray()
+      const allReturned = refreshed.every((i) => i.returnedQuantity >= i.quantity)
+      await db.purchases.update(purchase.id, {
+        status: allReturned ? 'returned' : 'partial_return',
+      })
+
+      const sup = await db.suppliers.get(purchase.supplierId)
+      if (sup) {
+        await db.suppliers.update(sup.id, {
+          outstandingDue: roundMoney(Math.max(0, sup.outstandingDue - totalAmount)),
+          updatedAt: now,
+        })
+      }
+
+      const payCount = await db.payments.count()
+      await db.payments.add({
+        id: uid('pay'),
+        paymentNumber: `PREF-${new Date().getFullYear()}-${String(payCount + 1).padStart(4, '0')}`,
+        entityType: 'supplier',
+        entityId: purchase.supplierId,
+        entityName: purchase.supplierName,
+        referenceId: purchase.id,
+        referenceNo: returnRecord.returnNumber,
+        direction: 'in',
+        amount: totalAmount,
+        method: params.refundMethod,
+        notes: `Purchase return credit for ${purchase.purchaseNumber}`,
+        recordedBy: actor.name,
+        createdAt: now,
+      })
+    }
+  )
+
+  for (const pid of affectedProducts) {
+    await syncProductFromBatches(pid)
+  }
+
+  await logActivity('Purchases', 'Purchase Return', `${returnRecord.returnNumber} — ৳ ${totalAmount.toFixed(2)}`)
+  await refreshSystemNotifications()
+  return returnRecord
+}
+
+/* ============================================================================
+ * CUSTOMERS, SUPPLIERS, PAYMENTS, CATEGORIES, EXPENSES, STAFF, SETTINGS
+ * ========================================================================== */
+
+export async function createCustomer(
+  data: Omit<
+    Customer,
+    'id' | 'customerCode' | 'outstandingBalance' | 'totalPurchases' | 'totalOrders' | 'status' | 'createdAt' | 'updatedAt'
+  > & { status?: Customer['status'] }
+): Promise<Customer> {
+  const now = new Date().toISOString()
+  const count = await repositories.customers.count()
+  const customer: Customer = {
+    ...data,
+    id: uid('cust'),
+    customerCode: `CUS-${String(count).padStart(4, '0')}`,
+    status: data.status || 'active',
+    outstandingBalance: roundMoney(data.openingBalance || 0),
+    totalPurchases: 0,
+    totalOrders: 0,
+    createdAt: now,
+    updatedAt: now,
+  }
+  await repositories.customers.create(customer)
+  await logActivity('Customers', 'Added Customer', `${customer.name} (${customer.customerCode})`)
+  return customer
+}
+
+export async function updateCustomer(id: string, patch: Partial<Customer>): Promise<void> {
+  const now = new Date().toISOString()
+  await repositories.customers.update(id, { ...patch, updatedAt: now })
+  if (patch.name) {
+    const linkedPatients = await db.patients.where('linkedCustomerId').equals(id).toArray()
+    for (const pt of linkedPatients) {
+      await db.patients.update(pt.id, { linkedCustomerName: patch.name, updatedAt: now })
+    }
+  }
+  await logActivity('Customers', 'Updated Customer', `${patch.name || id}`)
+}
+
+export async function deleteCustomer(id: string): Promise<{ archived: boolean }> {
+  const cust = await repositories.customers.getById(id)
+  if (cust?.isDefaultWalkIn) throw new Error('Default Walk-in Customer cannot be deleted.')
+  const [salesCount, patientsCount] = await Promise.all([
+    db.sales.where('customerId').equals(id).count(),
+    db.patients.where('linkedCustomerId').equals(id).count(),
+  ])
+  if (salesCount > 0 || patientsCount > 0) {
+    await repositories.customers.update(id, {
+      status: 'archived',
+      updatedAt: new Date().toISOString(),
+    })
+    await logActivity(
+      'Customers',
+      'Archived Customer',
+      `${cust?.name || id} archived (linked to ${salesCount} sale(s) / ${patientsCount} patient(s))`
+    )
+    return { archived: true }
+  }
+  await repositories.customers.delete(id)
+  await logActivity('Customers', 'Deleted Customer', cust?.name || id)
+  return { archived: false }
+}
+
+/* ============================================================================
+ * PATIENTS, DOCTORS, PRESCRIPTIONS & BRANDS SERVICES
+ * ========================================================================== */
+
+export async function createPatient(
+  data: Omit<Patient, 'id' | 'patientCode' | 'linkedCustomerName' | 'status' | 'createdAt' | 'updatedAt'>
+): Promise<Patient> {
+  const customer = await repositories.customers.getById(data.linkedCustomerId)
+  if (!customer) throw new Error('Selected linked customer not found.')
+  const now = new Date().toISOString()
+  const count = await repositories.patients.count()
+  const patient: Patient = {
+    ...data,
+    id: uid('pat'),
+    patientCode: `PAT-${String(count + 1).padStart(4, '0')}`,
+    linkedCustomerName: customer.name,
+    status: 'active',
+    createdAt: now,
+    updatedAt: now,
+  }
+  await repositories.patients.create(patient)
+  await logActivity('Patients', 'Added Patient', `${patient.name} (${patient.patientCode}) linked to ${customer.name}`)
+  return patient
+}
+
+export async function updatePatient(id: string, patch: Partial<Patient>): Promise<void> {
+  const nextPatch: Partial<Patient> = { ...patch, updatedAt: new Date().toISOString() }
+  if (patch.linkedCustomerId) {
+    const cust = await repositories.customers.getById(patch.linkedCustomerId)
+    if (cust) nextPatch.linkedCustomerName = cust.name
+  }
+  await repositories.patients.update(id, nextPatch)
+  await logActivity('Patients', 'Updated Patient', patch.name || id)
+}
+
+export async function deleteOrArchivePatient(id: string): Promise<{ archived: boolean }> {
+  const pat = await repositories.patients.getById(id)
+  if (!pat) return { archived: false }
+  const [salesCount, rxCount] = await Promise.all([
+    db.sales.where('patientId').equals(id).count(),
+    db.prescriptions.where('patientId').equals(id).count(),
+  ])
+  if (salesCount > 0 || rxCount > 0) {
+    await repositories.patients.update(id, {
+      status: 'archived',
+      updatedAt: new Date().toISOString(),
+    })
+    await logActivity(
+      'Patients',
+      'Archived Patient',
+      `${pat.name} archived to preserve ${salesCount} sale(s) and ${rxCount} prescription(s)`
+    )
+    return { archived: true }
+  }
+  await repositories.patients.delete(id)
+  await logActivity('Patients', 'Deleted Patient', pat.name)
+  return { archived: false }
+}
+
+export async function createDoctor(
+  data: Omit<Doctor, 'id' | 'doctorCode' | 'createdAt' | 'updatedAt'>
+): Promise<Doctor> {
+  const now = new Date().toISOString()
+  const count = await repositories.doctors.count()
+  const doctor: Doctor = {
+    ...data,
+    id: uid('doc'),
+    doctorCode: `DOC-${String(count + 1).padStart(4, '0')}`,
+    createdAt: now,
+    updatedAt: now,
+  }
+  await repositories.doctors.create(doctor)
+  await logActivity('Doctors', 'Added Doctor', `${doctor.name} (${doctor.specialization})`)
+  return doctor
+}
+
+export async function updateDoctor(id: string, patch: Partial<Doctor>): Promise<void> {
+  await repositories.doctors.update(id, { ...patch, updatedAt: new Date().toISOString() })
+  await logActivity('Doctors', 'Updated Doctor', patch.name || id)
+}
+
+export async function deleteDoctor(id: string): Promise<void> {
+  const doc = await repositories.doctors.getById(id)
+  await repositories.doctors.delete(id)
+  await logActivity('Doctors', 'Deleted Doctor', doc?.name || id)
+}
+
+export async function createPrescription(
+  data: Omit<
+    Prescription,
+    'id' | 'prescriptionCode' | 'customerName' | 'patientName' | 'createdAt' | 'updatedAt'
+  >
+): Promise<Prescription> {
+  const [cust, pat, count] = await Promise.all([
+    repositories.customers.getById(data.customerId),
+    data.patientId ? repositories.patients.getById(data.patientId) : Promise.resolve(undefined),
+    repositories.prescriptions.count(),
+  ])
+  const now = new Date().toISOString()
+  const year = new Date().getFullYear()
+  const rx: Prescription = {
+    ...data,
+    id: uid('rx'),
+    prescriptionCode: `RX-${year}-${String(count + 1).padStart(4, '0')}`,
+    customerName: cust?.name || 'Walk-in Customer',
+    patientName: pat?.name || undefined,
+    createdAt: now,
+    updatedAt: now,
+  }
+  await repositories.prescriptions.create(rx)
+  await logActivity(
+    'Prescriptions',
+    'Saved Prescription',
+    `${rx.prescriptionCode} (${rx.referenceNumber}) for ${rx.patientName || rx.customerName}`
+  )
+  return rx
+}
+
+export async function updatePrescription(id: string, patch: Partial<Prescription>): Promise<void> {
+  const next: Partial<Prescription> = { ...patch, updatedAt: new Date().toISOString() }
+  if (patch.customerId) {
+    const cust = await repositories.customers.getById(patch.customerId)
+    if (cust) next.customerName = cust.name
+  }
+  if (patch.patientId !== undefined) {
+    const pat = patch.patientId ? await repositories.patients.getById(patch.patientId) : undefined
+    next.patientName = pat?.name || undefined
+  }
+  await repositories.prescriptions.update(id, next)
+  await logActivity('Prescriptions', 'Updated Prescription', patch.referenceNumber || id)
+}
+
+export async function deletePrescription(id: string): Promise<void> {
+  const rx = await repositories.prescriptions.getById(id)
+  await repositories.prescriptions.delete(id)
+  await logActivity('Prescriptions', 'Deleted Prescription', rx?.prescriptionCode || id)
+}
+
+export async function createBrand(
+  data: Omit<Brand, 'id' | 'createdAt'>
+): Promise<Brand> {
+  const dup = (await repositories.brands.getAll()).find(
+    (b) => b.name.toLowerCase() === data.name.trim().toLowerCase()
+  )
+  if (dup) throw new Error(`Brand "${data.name}" already exists.`)
+  const brand: Brand = {
+    ...data,
+    id: uid('br'),
+    name: data.name.trim(),
+    createdAt: new Date().toISOString(),
+  }
+  await repositories.brands.create(brand)
+  await logActivity('Brands', 'Created Brand', brand.name)
+  return brand
+}
+
+export async function updateBrand(id: string, patch: Partial<Brand>): Promise<void> {
+  const existing = await repositories.brands.getById(id)
+  await repositories.brands.update(id, patch)
+  if (existing && patch.name && patch.name !== existing.name) {
+    const prods = await db.products.where('brand').equals(existing.name).toArray()
+    for (const p of prods) {
+      await db.products.update(p.id, { brand: patch.name })
+    }
+  }
+  await logActivity('Brands', 'Updated Brand', patch.name || id)
+}
+
+export async function deleteBrand(id: string): Promise<void> {
+  const brand = await repositories.brands.getById(id)
+  if (!brand) return
+  const linked = await db.products.where('brand').equals(brand.name).count()
+  if (linked > 0) {
+    throw new Error(`Cannot delete brand "${brand.name}" while ${linked} product(s) use it.`)
+  }
+  await repositories.brands.delete(id)
+  await logActivity('Brands', 'Deleted Brand', brand.name)
+}
+
+export async function toggleNotificationRead(id: string, read: boolean): Promise<void> {
+  await repositories.notifications.update(id, { read })
+}
+
+export async function deleteNotification(id: string): Promise<void> {
+  await repositories.notifications.delete(id)
+}
+
+export async function recordCustomerDuePayment(params: {
+  customerId: string
+  amount: number
+  method: Exclude<PaymentMethod, 'split'>
+  transactionRef?: string
+  notes?: string
+}): Promise<void> {
+  const cust = await repositories.customers.getById(params.customerId)
+  if (!cust) throw new Error('Customer not found.')
+  if (params.amount <= 0) throw new Error('Payment amount must be greater than 0.')
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+  const payCount = await repositories.payments.count()
+
+  await db.transaction('rw', [db.customers, db.payments], async () => {
+    await db.customers.update(cust.id, {
+      outstandingBalance: roundMoney(Math.max(0, cust.outstandingBalance - params.amount)),
+      updatedAt: now,
+    })
+    await db.payments.add({
+      id: uid('pay'),
+      paymentNumber: `CPAY-${new Date().getFullYear()}-${String(payCount + 1).padStart(4, '0')}`,
+      entityType: 'customer',
+      entityId: cust.id,
+      entityName: cust.name,
+      direction: 'in',
+      amount: roundMoney(params.amount),
+      method: params.method,
+      transactionRef: params.transactionRef,
+      notes: params.notes || 'Customer due settlement',
+      recordedBy: actor.name,
+      createdAt: now,
+    })
+  })
+  await logActivity('Customers', 'Due Collected', `Collected ৳ ${params.amount.toFixed(2)} from ${cust.name}`)
+}
+
+export async function createSupplier(
+  data: Omit<Supplier, 'id' | 'outstandingDue' | 'totalSupplied' | 'totalOrders' | 'createdAt' | 'updatedAt'>
+): Promise<Supplier> {
+  const now = new Date().toISOString()
+  const supplier: Supplier = {
+    ...data,
+    id: uid('sup'),
+    outstandingDue: roundMoney(data.openingBalance || 0),
+    totalSupplied: 0,
+    totalOrders: 0,
+    createdAt: now,
+    updatedAt: now,
+  }
+  await repositories.suppliers.create(supplier)
+  await logActivity('Suppliers', 'Added Supplier', `${supplier.name} (${supplier.phone})`)
+  return supplier
+}
+
+export async function updateSupplier(id: string, patch: Partial<Supplier>): Promise<void> {
+  await repositories.suppliers.update(id, { ...patch, updatedAt: new Date().toISOString() })
+  await logActivity('Suppliers', 'Updated Supplier', `${patch.name || id}`)
+}
+
+export async function deleteSupplier(id: string): Promise<void> {
+  const sup = await repositories.suppliers.getById(id)
+  await repositories.suppliers.delete(id)
+  await logActivity('Suppliers', 'Deleted Supplier', sup?.name || id)
+}
+
+export async function recordSupplierDuePayment(params: {
+  supplierId: string
+  amount: number
+  method: Exclude<PaymentMethod, 'split'>
+  transactionRef?: string
+  notes?: string
+}): Promise<void> {
+  const sup = await repositories.suppliers.getById(params.supplierId)
+  if (!sup) throw new Error('Supplier not found.')
+  if (params.amount <= 0) throw new Error('Payment amount must be greater than 0.')
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+  const payCount = await repositories.payments.count()
+
+  await db.transaction('rw', [db.suppliers, db.payments], async () => {
+    await db.suppliers.update(sup.id, {
+      outstandingDue: roundMoney(Math.max(0, sup.outstandingDue - params.amount)),
+      updatedAt: now,
+    })
+    await db.payments.add({
+      id: uid('pay'),
+      paymentNumber: `SPAY-${new Date().getFullYear()}-${String(payCount + 1).padStart(4, '0')}`,
+      entityType: 'supplier',
+      entityId: sup.id,
+      entityName: sup.name,
+      direction: 'out',
+      amount: roundMoney(params.amount),
+      method: params.method,
+      transactionRef: params.transactionRef,
+      notes: params.notes || 'Supplier due settlement',
+      recordedBy: actor.name,
+      createdAt: now,
+    })
+  })
+  await logActivity('Suppliers', 'Supplier Paid', `Paid ৳ ${params.amount.toFixed(2)} to ${sup.name}`)
+}
+
+export async function createCategory(data: Omit<Category, 'id' | 'slug' | 'createdAt'>): Promise<Category> {
+  const cat: Category = {
+    ...data,
+    id: uid('cat'),
+    slug: data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+    createdAt: new Date().toISOString(),
+  }
+  await repositories.categories.create(cat)
+  await logActivity('Categories', 'Created Category', cat.name)
+  return cat
+}
+
+export async function updateCategory(id: string, patch: Partial<Category>): Promise<void> {
+  await repositories.categories.update(id, patch)
+  if (patch.name) {
+    const prods = await db.products.where('categoryId').equals(id).toArray()
+    for (const p of prods) {
+      await db.products.update(p.id, { categoryName: patch.name })
+    }
+  }
+}
+
+export async function deleteCategory(id: string): Promise<void> {
+  const linked = await db.products.where('categoryId').equals(id).count()
+  if (linked > 0) {
+    throw new Error(`Cannot delete category with ${linked} assigned product(s). Reassign products first.`)
+  }
+  await repositories.categories.delete(id)
+}
+
+export async function createExpenseCategory(name: string, description = ''): Promise<ExpenseCategory> {
+  const ec: ExpenseCategory = {
+    id: uid('expcat'),
+    name: name.trim(),
+    description: description.trim(),
+    createdAt: new Date().toISOString(),
+  }
+  await repositories.expenseCategories.create(ec)
+  return ec
+}
+
+export async function createExpense(
+  data: Omit<Expense, 'id' | 'expenseNumber' | 'categoryName' | 'createdBy' | 'createdAt'>
+): Promise<Expense> {
+  const [cat, actor, count] = await Promise.all([
+    repositories.expenseCategories.getById(data.categoryId),
+    getActiveActor(),
+    repositories.expenses.count(),
+  ])
+  const expense: Expense = {
+    ...data,
+    id: uid('exp'),
+    expenseNumber: `EXP-${new Date().getFullYear()}-${String(count + 1).padStart(3, '0')}`,
+    categoryName: cat?.name || 'General',
+    createdBy: actor.name,
+    createdAt: new Date().toISOString(),
+  }
+  await repositories.expenses.create(expense)
+  await logActivity('Expenses', 'Recorded Expense', `${expense.title} — ৳ ${expense.amount.toFixed(2)}`)
+  return expense
+}
+
+export async function updateExpense(id: string, patch: Partial<Expense>): Promise<void> {
+  if (patch.categoryId) {
+    const cat = await repositories.expenseCategories.getById(patch.categoryId)
+    if (cat) patch.categoryName = cat.name
+  }
+  await repositories.expenses.update(id, patch)
+  await logActivity('Expenses', 'Updated Expense', patch.title || id)
+}
+
+export async function deleteExpense(id: string): Promise<void> {
+  await repositories.expenses.delete(id)
+  await logActivity('Expenses', 'Deleted Expense', id)
+}
+
+export async function createStaffMember(data: Omit<StaffMember, 'id' | 'joinedAt'>): Promise<StaffMember> {
+  const member: StaffMember = {
+    ...data,
+    id: uid('staff'),
+    joinedAt: new Date().toISOString().slice(0, 10),
+    lastActiveAt: new Date().toISOString(),
+  }
+  await repositories.staff.create(member)
+  await logActivity('Staff', 'Added Staff', `${member.name} (${member.role})`)
+  return member
+}
+
+export async function updateStaffMember(id: string, patch: Partial<StaffMember>): Promise<void> {
+  await repositories.staff.update(id, patch)
+  await logActivity('Staff', 'Updated Staff', patch.name || id)
+}
+
+export async function deleteStaffMember(id: string): Promise<void> {
+  const settings = await repositories.settings.getById('app_settings')
+  if (settings?.user.activeStaffId === id) {
+    throw new Error('Cannot delete the currently active staff session.')
+  }
+  await repositories.staff.delete(id)
+}
+
+export async function switchActiveStaff(staffId: string): Promise<void> {
+  const member = await repositories.staff.getById(staffId)
+  if (!member) throw new Error('Staff member not found.')
+  const settings = await repositories.settings.getById('app_settings')
+  if (!settings) return
+  const now = new Date().toISOString()
+  await repositories.settings.upsert({
+    ...settings,
+    user: {
+      activeStaffId: member.id,
+      profileName: member.name,
+      profileEmail: member.email,
+      profilePhone: member.phone,
+    },
+    updatedAt: now,
+  })
+  await repositories.staff.update(member.id, { lastActiveAt: now })
+  await logActivity('Staff', 'Switched Active Role', `Active user switched to ${member.name} (${member.role})`)
+}
+
+export async function updateAppSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
+  const current = await repositories.settings.getById('app_settings')
+  if (!current) throw new Error('Settings record missing.')
+  const merged: AppSettings = {
+    ...current,
+    ...patch,
+    store: { ...current.store, ...(patch.store || {}) },
+    pos: { ...current.pos, ...(patch.pos || {}) },
+    inventory: { ...current.inventory, ...(patch.inventory || {}) },
+    user: { ...current.user, ...(patch.user || {}) },
+    updatedAt: new Date().toISOString(),
+  }
+  await repositories.settings.upsert(merged)
+  await logActivity('Settings', 'Updated Settings', 'Application settings saved.')
+  await refreshSystemNotifications()
+  return merged
+}
+
+export async function markAllNotificationsRead(): Promise<void> {
+  const all = await repositories.notifications.getAll()
+  await repositories.notifications.bulkPut(all.map((n) => ({ ...n, read: true })))
+}
+
+/* ============================================================================
+ * BACKUP & RESTORE (INDEXEDDB SNAPSHOT)
+ * ========================================================================== */
+
+export async function exportFullDatabaseBackup(): Promise<string> {
+  const snapshot = {
+    application: 'Demo Pharmacy Management',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    data: {
+      products: await db.products.toArray(),
+      categories: await db.categories.toArray(),
+      brands: await db.brands.toArray(),
+      batches: await db.batches.toArray(),
+      stockMovements: await db.stockMovements.toArray(),
+      sales: await db.sales.toArray(),
+      saleItems: await db.saleItems.toArray(),
+      draftSales: await db.draftSales.toArray(),
+      purchases: await db.purchases.toArray(),
+      purchaseItems: await db.purchaseItems.toArray(),
+      customers: await db.customers.toArray(),
+      patients: await db.patients.toArray(),
+      doctors: await db.doctors.toArray(),
+      prescriptions: await db.prescriptions.toArray(),
+      suppliers: await db.suppliers.toArray(),
+      payments: await db.payments.toArray(),
+      expenses: await db.expenses.toArray(),
+      expenseCategories: await db.expenseCategories.toArray(),
+      returns: await db.returns.toArray(),
+      notifications: await db.notifications.toArray(),
+      staff: await db.staff.toArray(),
+      activityLogs: await db.activityLogs.toArray(),
+      settings: await db.settings.toArray(),
+    },
+  }
+  await logActivity('Settings', 'Exported Backup', 'Exported complete IndexedDB JSON backup.')
+  return JSON.stringify(snapshot, null, 2)
+}
+
+export async function restoreFullDatabaseBackup(jsonContent: string): Promise<void> {
+  let parsed: { application?: string; data?: Record<string, unknown[]> }
+  try {
+    parsed = JSON.parse(jsonContent)
+  } catch {
+    throw new Error('Invalid JSON backup file.')
+  }
+  if (!parsed?.data || !Array.isArray(parsed.data.products)) {
+    throw new Error('Backup file does not match Demo Pharmacy Management schema.')
+  }
+
+  const d = parsed.data
+  await db.transaction(
+    'rw',
+    [
+      db.products,
+      db.categories,
+      db.brands,
+      db.batches,
+      db.stockMovements,
+      db.sales,
+      db.saleItems,
+      db.draftSales,
+      db.purchases,
+      db.purchaseItems,
+      db.customers,
+      db.patients,
+      db.doctors,
+      db.prescriptions,
+      db.suppliers,
+      db.payments,
+      db.expenses,
+      db.expenseCategories,
+      db.returns,
+      db.notifications,
+      db.staff,
+      db.activityLogs,
+      db.settings,
+    ],
+    async () => {
+      await Promise.all([
+        db.products.clear(),
+        db.categories.clear(),
+        db.brands.clear(),
+        db.batches.clear(),
+        db.stockMovements.clear(),
+        db.sales.clear(),
+        db.saleItems.clear(),
+        db.draftSales.clear(),
+        db.purchases.clear(),
+        db.purchaseItems.clear(),
+        db.customers.clear(),
+        db.patients.clear(),
+        db.doctors.clear(),
+        db.prescriptions.clear(),
+        db.suppliers.clear(),
+        db.payments.clear(),
+        db.expenses.clear(),
+        db.expenseCategories.clear(),
+        db.returns.clear(),
+        db.notifications.clear(),
+        db.staff.clear(),
+        db.activityLogs.clear(),
+        db.settings.clear(),
+      ])
+
+      if (d.products?.length) await db.products.bulkPut(d.products as Product[])
+      if (d.categories?.length) await db.categories.bulkPut(d.categories as Category[])
+      if (d.brands?.length) await db.brands.bulkPut(d.brands as never[])
+      if (d.batches?.length) await db.batches.bulkPut(d.batches as Batch[])
+      if (d.stockMovements?.length) await db.stockMovements.bulkPut(d.stockMovements as StockMovement[])
+      if (d.sales?.length) await db.sales.bulkPut(d.sales as Sale[])
+      if (d.saleItems?.length) await db.saleItems.bulkPut(d.saleItems as SaleItem[])
+      if (d.draftSales?.length) await db.draftSales.bulkPut(d.draftSales as DraftSale[])
+      if (d.purchases?.length) await db.purchases.bulkPut(d.purchases as Purchase[])
+      if (d.purchaseItems?.length) await db.purchaseItems.bulkPut(d.purchaseItems as PurchaseItem[])
+      if (d.customers?.length) await db.customers.bulkPut(d.customers as Customer[])
+      if (d.patients?.length) await db.patients.bulkPut(d.patients as Patient[])
+      if (d.doctors?.length) await db.doctors.bulkPut(d.doctors as Doctor[])
+      if (d.prescriptions?.length) await db.prescriptions.bulkPut(d.prescriptions as Prescription[])
+      if (d.suppliers?.length) await db.suppliers.bulkPut(d.suppliers as Supplier[])
+      if (d.payments?.length) await db.payments.bulkPut(d.payments as Payment[])
+      if (d.expenses?.length) await db.expenses.bulkPut(d.expenses as Expense[])
+      if (d.expenseCategories?.length) await db.expenseCategories.bulkPut(d.expenseCategories as ExpenseCategory[])
+      if (d.returns?.length) await db.returns.bulkPut(d.returns as ReturnRecord[])
+      if (d.notifications?.length) await db.notifications.bulkPut(d.notifications as NotificationItem[])
+      if (d.staff?.length) await db.staff.bulkPut(d.staff as StaffMember[])
+      if (d.activityLogs?.length) await db.activityLogs.bulkPut(d.activityLogs as ActivityLog[])
+      if (d.settings?.length) await db.settings.bulkPut(d.settings as AppSettings[])
+    }
+  )
+
+  await logActivity('Settings', 'Restored Backup', 'Restored full database backup from JSON file.')
+}

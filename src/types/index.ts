@@ -1,0 +1,523 @@
+export type ProductStatus = 'active' | 'inactive' | 'discontinued'
+
+export type PaymentMethod =
+  | 'cash'
+  | 'card'
+  | 'bkash'
+  | 'nagad'
+  | 'rocket'
+  | 'bank_transfer'
+  | 'split'
+
+export type PaymentStatus = 'paid' | 'partial' | 'due' | 'refunded'
+
+export type StockMovementType =
+  | 'opening'
+  | 'stock_in'
+  | 'stock_out'
+  | 'sale'
+  | 'purchase'
+  | 'adjustment'
+  | 'damaged'
+  | 'expired'
+  | 'sale_return'
+  | 'purchase_return'
+
+export type CustomerType =
+  | 'walk_in'
+  | 'general'
+  | 'regular'
+  | 'wholesale'
+  | 'clinic'
+  | 'doctor'
+  | 'vip'
+  | 'corporate'
+  | 'hospital'
+
+export type GenderOption = '' | 'male' | 'female' | 'other'
+export type BloodGroupOption = '' | 'A+' | 'A-' | 'B+' | 'B-' | 'AB+' | 'AB-' | 'O+' | 'O-'
+
+export type StaffRole =
+  | 'Super Admin'
+  | 'Admin'
+  | 'Manager'
+  | 'Cashier'
+  | 'Pharmacist'
+  | 'Inventory Manager'
+
+export type PermissionKey =
+  | 'pos.access'
+  | 'pos.discount'
+  | 'products.view'
+  | 'products.manage'
+  | 'inventory.view'
+  | 'inventory.manage'
+  | 'purchases.view'
+  | 'purchases.manage'
+  | 'sales.view'
+  | 'sales.return'
+  | 'customers.manage'
+  | 'patients.view_medical'
+  | 'suppliers.manage'
+  | 'expenses.manage'
+  | 'reports.view'
+  | 'staff.manage'
+  | 'settings.manage'
+
+export interface Category {
+  id: string
+  name: string
+  slug: string
+  icon: string
+  description?: string
+  isService?: boolean
+  createdAt: string
+}
+
+export interface Brand {
+  id: string
+  name: string
+  manufacturer?: string
+  country?: string
+  description?: string
+  createdAt: string
+}
+
+export interface Product {
+  id: string
+  name: string
+  genericName: string
+  brand: string
+  sku: string
+  barcode: string
+  categoryId: string
+  categoryName: string
+  manufacturer: string
+  description: string
+  purchasePrice: number
+  sellingPrice: number
+  wholesalePrice: number
+  unit: string
+  stock: number
+  minStock: number
+  batchNumber: string
+  shelfLocation?: string
+  manufacturingDate: string
+  expiryDate: string
+  prescriptionRequired: boolean
+  isService?: boolean
+  vatRate: number
+  imageUrl: string
+  status: ProductStatus
+  createdAt: string
+  updatedAt: string
+}
+
+export interface Batch {
+  id: string
+  productId: string
+  productName: string
+  sku: string
+  batchNumber: string
+  shelfLocation?: string
+  manufacturingDate: string
+  expiryDate: string
+  quantity: number
+  initialQuantity: number
+  purchasePrice: number
+  sellingPrice: number
+  supplierId?: string
+  purchaseId?: string
+  status: 'active' | 'depleted' | 'expired' | 'damaged'
+  createdAt: string
+  updatedAt: string
+}
+
+export interface StockMovement {
+  id: string
+  productId: string
+  productName: string
+  sku: string
+  batchId?: string
+  batchNumber?: string
+  type: StockMovementType
+  quantityChange: number
+  previousStock: number
+  newStock: number
+  unitCost: number
+  totalValue: number
+  referenceType?: 'sale' | 'purchase' | 'adjustment' | 'return' | 'manual'
+  referenceId?: string
+  referenceNo?: string
+  reason?: string
+  performedBy: string
+  createdAt: string
+}
+
+export interface SplitPaymentEntry {
+  method: Exclude<PaymentMethod, 'split'>
+  amount: number
+  transactionRef?: string
+}
+
+export interface SaleItem {
+  id: string
+  saleId: string
+  productId: string
+  productName: string
+  genericName?: string
+  sku: string
+  unit: string
+  quantity: number
+  unitPrice: number
+  purchasePrice: number
+  discountAmount: number
+  vatRate: number
+  vatAmount: number
+  lineTotal: number
+  batchAllocations: {
+    batchId: string
+    batchNumber: string
+    expiryDate: string
+    quantity: number
+  }[]
+  returnedQuantity: number
+}
+
+export interface Sale {
+  id: string
+  invoiceNumber: string
+  customerId: string
+  customerName: string
+  customerPhone?: string
+  patientId?: string
+  patientName?: string
+  prescriptionId?: string
+  prescriptionRef?: string
+  doctorId?: string
+  doctorName?: string
+  itemsCount: number
+  subtotal: number
+  discountType: 'fixed' | 'percent'
+  discountValue: number
+  discountAmount: number
+  insuranceProvider?: string
+  insuranceAmount: number
+  deliveryCharge: number
+  vatRate: number
+  vatAmount: number
+  grandTotal: number
+  paidAmount: number
+  dueAmount: number
+  changeAmount: number
+  paymentMethod: PaymentMethod
+  splitPayments?: SplitPaymentEntry[]
+  transactionRef?: string
+  paymentStatus: PaymentStatus
+  status: 'completed' | 'returned' | 'partial_return'
+  notes?: string
+  cashierId: string
+  cashierName: string
+  createdAt: string
+}
+
+export interface DraftSale {
+  id: string
+  draftName: string
+  customerId: string
+  customerName: string
+  patientId?: string
+  patientName?: string
+  prescriptionId?: string
+  prescriptionRef?: string
+  doctorId?: string
+  doctorName?: string
+  items: {
+    productId: string
+    quantity: number
+  }[]
+  discountType: 'fixed' | 'percent'
+  discountValue: number
+  insuranceProvider?: string
+  insuranceAmount: number
+  deliveryCharge: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface PurchaseItem {
+  id: string
+  purchaseId: string
+  productId: string
+  productName: string
+  sku: string
+  batchNumber: string
+  manufacturingDate: string
+  expiryDate: string
+  quantity: number
+  unitCost: number
+  sellingPrice: number
+  discountAmount: number
+  vatAmount: number
+  lineTotal: number
+  returnedQuantity: number
+}
+
+export interface Purchase {
+  id: string
+  purchaseNumber: string
+  supplierInvoiceNo: string
+  supplierId: string
+  supplierName: string
+  purchaseDate: string
+  itemsCount: number
+  subtotal: number
+  discountAmount: number
+  vatAmount: number
+  shippingCost: number
+  grandTotal: number
+  paidAmount: number
+  dueAmount: number
+  paymentMethod: Exclude<PaymentMethod, 'split'>
+  paymentStatus: PaymentStatus
+  stockReceived: boolean
+  receivedAt?: string
+  status: 'received' | 'pending' | 'returned' | 'partial_return'
+  notes?: string
+  createdBy: string
+  createdAt: string
+}
+
+export interface Customer {
+  id: string
+  customerCode: string
+  name: string
+  phone: string
+  altPhone?: string
+  email?: string
+  address?: string
+  customerType: CustomerType
+  gender?: GenderOption
+  dateOfBirth?: string
+  openingBalance: number
+  outstandingBalance: number
+  totalPurchases: number
+  totalOrders: number
+  status: 'active' | 'inactive' | 'archived'
+  isDefaultWalkIn?: boolean
+  notes?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface Patient {
+  id: string
+  patientCode: string
+  name: string
+  linkedCustomerId: string
+  linkedCustomerName: string
+  phone?: string
+  dateOfBirth?: string
+  age?: number
+  gender?: GenderOption
+  address?: string
+  bloodGroup?: BloodGroupOption
+  notes?: string
+  medicalNotes?: string
+  status: 'active' | 'archived'
+  createdAt: string
+  updatedAt: string
+}
+
+export interface Doctor {
+  id: string
+  doctorCode: string
+  name: string
+  specialization: string
+  phone: string
+  chamber: string
+  registrationNo?: string
+  address?: string
+  notes?: string
+  status: 'active' | 'inactive'
+  createdAt: string
+  updatedAt: string
+}
+
+export interface Prescription {
+  id: string
+  prescriptionCode: string
+  patientId?: string
+  patientName?: string
+  customerId: string
+  customerName: string
+  doctorId?: string
+  doctorName: string
+  doctorRegNo?: string
+  prescriptionDate: string
+  referenceNumber: string
+  fileDataUrl?: string
+  fileName?: string
+  fileMimeType?: string
+  notes?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface Supplier {
+  id: string
+  name: string
+  companyName?: string
+  contactPerson?: string
+  phone: string
+  email?: string
+  address?: string
+  tradeLicense?: string
+  openingBalance: number
+  outstandingDue: number
+  totalSupplied: number
+  totalOrders: number
+  notes?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface Payment {
+  id: string
+  paymentNumber: string
+  entityType: 'customer' | 'supplier' | 'sale' | 'purchase' | 'refund'
+  entityId: string
+  entityName: string
+  referenceId?: string
+  referenceNo?: string
+  direction: 'in' | 'out'
+  amount: number
+  method: PaymentMethod
+  transactionRef?: string
+  notes?: string
+  recordedBy: string
+  createdAt: string
+}
+
+export interface ExpenseCategory {
+  id: string
+  name: string
+  description?: string
+  createdAt: string
+}
+
+export interface Expense {
+  id: string
+  expenseNumber: string
+  categoryId: string
+  categoryName: string
+  title: string
+  amount: number
+  expenseDate: string
+  paymentMethod: Exclude<PaymentMethod, 'split'>
+  referenceNo?: string
+  notes?: string
+  createdBy: string
+  createdAt: string
+}
+
+export interface ReturnRecord {
+  id: string
+  returnNumber: string
+  returnType: 'sale_return' | 'purchase_return'
+  referenceId: string
+  referenceNo: string
+  partyId: string
+  partyName: string
+  items: {
+    productId: string
+    productName: string
+    sku: string
+    batchNumber?: string
+    quantity: number
+    unitAmount: number
+    lineTotal: number
+  }[]
+  totalAmount: number
+  refundMethod: Exclude<PaymentMethod, 'split'>
+  reason: string
+  processedBy: string
+  createdAt: string
+}
+
+export interface NotificationItem {
+  id: string
+  type: 'low_stock' | 'out_of_stock' | 'expiry_warning' | 'expired' | 'system'
+  title: string
+  message: string
+  severity: 'info' | 'warning' | 'danger'
+  read: boolean
+  relatedId?: string
+  createdAt: string
+}
+
+export interface StaffMember {
+  id: string
+  name: string
+  email: string
+  phone: string
+  role: StaffRole
+  status: 'active' | 'inactive'
+  permissions: PermissionKey[]
+  pinCode?: string
+  joinedAt: string
+  lastActiveAt?: string
+}
+
+export interface ActivityLog {
+  id: string
+  staffId: string
+  staffName: string
+  staffRole: StaffRole
+  action: string
+  module: string
+  details: string
+  createdAt: string
+}
+
+export interface AppSettings {
+  id: string
+  store: {
+    storeName: string
+    tagline: string
+    logoUrl: string
+    address: string
+    phone: string
+    email: string
+    licenseNumber: string
+    invoicePrefix: string
+    purchasePrefix: string
+  }
+  pos: {
+    vatRate: number
+    defaultCustomerId: string
+    defaultPaymentMethod: Exclude<PaymentMethod, 'split'>
+    receiptHeader: string
+    receiptFooter: string
+    showLogoOnReceipt: boolean
+    showDoctorOnReceipt: boolean
+    barcodePrefix: string
+    barcodeFormat: 'CODE128' | 'EAN13'
+    autoPrintReceipt: boolean
+  }
+  inventory: {
+    lowStockThreshold: number
+    expiryAlertDays: number
+    enableFefo: boolean
+    blockExpiredSales: boolean
+    preventNegativeStock: boolean
+    autoGenerateBatch: boolean
+  }
+  user: {
+    activeStaffId: string
+    profileName: string
+    profileEmail: string
+    profilePhone: string
+  }
+  updatedAt: string
+}
