@@ -49,8 +49,11 @@ export function PosCheckoutModal({
   doctorId,
   prescriptionRef,
   doctorName,
+  counterId,
+  counterName,
   cartItems,
   subtotal,
+  itemDiscountsTotal,
   discountType,
   discountValue,
   discountAmount,
@@ -71,8 +74,11 @@ export function PosCheckoutModal({
   doctorId?: string | null
   prescriptionRef: string
   doctorName: string
-  cartItems: { productId: string; quantity: number }[]
+  counterId?: string
+  counterName?: string
+  cartItems: { productId: string; quantity: number; itemDiscountAmount?: number }[]
   subtotal: number
+  itemDiscountsTotal?: number
   discountType: 'fixed' | 'percent'
   discountValue: number
   discountAmount: number
@@ -144,6 +150,8 @@ export function PosCheckoutModal({
         doctorId: doctorId || null,
         prescriptionRef,
         doctorName,
+        counterId,
+        counterName,
         items: cartItems,
         discountType,
         discountValue,

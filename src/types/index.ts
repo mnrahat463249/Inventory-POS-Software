@@ -111,6 +111,10 @@ export interface Product {
   prescriptionRequired: boolean
   productType?: ProductClassification
   isService?: boolean
+  isLasa?: boolean
+  tallManName?: string
+  lasaPairName?: string
+  lasaWarningNote?: string
   vatRate: number
   imageUrl: string
   status: ProductStatus
@@ -508,6 +512,7 @@ export interface ActivityLog {
   action: string
   module: string
   details: string
+  metadata?: Record<string, unknown>
   createdAt: string
 }
 

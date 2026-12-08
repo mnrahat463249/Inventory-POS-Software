@@ -1,6 +1,7 @@
 import { db, repositories } from '@/repositories'
 import {
   allocateFefoBatches,
+  buildLasaAuditPayload,
   calculateReturnLineBreakdown,
   calculateSaleTotals,
   calculateWeightedBatchUnitCost,
@@ -59,7 +60,12 @@ async function getActiveActor(): Promise<{ id: string; name: string; role: Staff
   }
 }
 
-export async function logActivity(module: string, action: string, details: string): Promise<void> {
+export async function logActivity(
+  module: string,
+  action: string,
+  details: string,
+  metadata?: Record<string, unknown>
+): Promise<ActivityLog> {
   const actor = await getActiveActor()
   const entry: ActivityLog = {
     id: uid('log'),
@@ -69,9 +75,43 @@ export async function logActivity(module: string, action: string, details: strin
     module,
     action,
     details,
+    metadata,
     createdAt: new Date().toISOString(),
   }
   await repositories.activityLogs.create(entry)
+  return entry
+}
+
+/**
+ * Persists an immutable LASA (Look-Alike, Sound-Alike) clinical safety confirmation
+ * into IndexedDB `activityLogs` with staff identity, product, SKU/barcode, LASA pair,
+ * shelf location, trigger source, and exact timestamp.
+ */
+export async function recordLasaSafetyConfirmation(params: {
+  product: Product
+  triggerSource: 'click' | 'barcode' | 'search_enter'
+}): Promise<ActivityLog> {
+  const actor = await getActiveActor()
+  const confirmedAt = new Date().toISOString()
+  const audit = buildLasaAuditPayload({
+    product: params.product,
+    staffName: actor.name,
+    triggerSource: params.triggerSource,
+    confirmedAt,
+  })
+  const entry: ActivityLog = {
+    id: uid('lasa'),
+    staffId: actor.id,
+    staffName: actor.name,
+    staffRole: actor.role,
+    module: audit.module,
+    action: audit.action,
+    details: audit.details,
+    metadata: audit.metadata,
+    createdAt: confirmedAt,
+  }
+  await repositories.activityLogs.create(entry)
+  return entry
 }
 
 /**
@@ -840,17 +880,26 @@ export async function completePosCheckout(
     weightedBatchCost: number
   }[] = []
 
+  if (payload.discountValue < 0) {
+    throw new Error('Invoice discount cannot be negative.')
+  }
+
   for (const item of payload.items) {
     const product = await repositories.products.getById(item.productId)
     if (!product) throw new Error('One of the cart products no longer exists.')
     if (item.quantity <= 0) throw new Error(`Invalid quantity for ${product.name}.`)
+    if (item.itemDiscountAmount !== undefined && item.itemDiscountAmount < 0) {
+      throw new Error(`Item discount for ${product.name} cannot be negative.`)
+    }
 
     const { allocations } = await computeFefoAllocation(product.id, item.quantity, blockExpired)
     const weightedBatchCost = calculateWeightedBatchUnitCost(allocations, product.purchasePrice)
+    const lineGross = roundBdt(product.sellingPrice * item.quantity)
+    const safeItemDiscount = roundBdt(Math.min(lineGross, Math.max(0, item.itemDiscountAmount ?? 0)))
     preparedLines.push({
       product,
       quantity: item.quantity,
-      itemDiscountAmount: roundBdt(Math.max(0, item.itemDiscountAmount ?? 0)),
+      itemDiscountAmount: safeItemDiscount,
       allocations,
       weightedBatchCost,
     })

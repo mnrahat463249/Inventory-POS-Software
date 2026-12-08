@@ -32,8 +32,10 @@ import {
   Search,
   ShoppingBag,
   ShoppingCart,
+  ShieldAlert,
   Sparkles,
   Stethoscope,
+  Store,
   Sun,
   Syringe,
   Tag,
@@ -55,6 +57,7 @@ import { PosDraftsModal } from '@/components/pos/PosDraftsModal'
 import { AddCustomerModal, CUSTOMER_TYPE_LABELS } from '@/components/pos/AddCustomerModal'
 import { AddPatientModal } from '@/components/pos/AddPatientModal'
 import { AttachPrescriptionModal } from '@/components/pos/AttachPrescriptionModal'
+import { LasaSafetyModal } from '@/components/pos/LasaSafetyModal'
 import {
   useActiveStaff,
   useBatches,
@@ -70,11 +73,20 @@ import {
 } from '@/hooks/useData'
 import {
   markAllNotificationsRead,
+  recordLasaSafetyConfirmation,
   saveDraftSale,
   switchActiveStaff,
 } from '@/services/pharmacyService'
 import { usePosStore } from '@/store/usePosStore'
-import { formatCurrency, roundMoney } from '@/utils/currency'
+import {
+  FIVE_COUNTERS,
+  calculateItemDiscountAmount,
+  calculateSaleTotals,
+  isLasaProduct,
+  resolvePosCounter,
+  roundBdt,
+} from '@/utils/calculations'
+import { formatCurrency } from '@/utils/currency'
 import { formatExpiryShort, isExpiredDate, isExpiringSoonDate } from '@/utils/date'
 import type { Product } from '@/types'
 
@@ -120,6 +132,7 @@ export function PosPage() {
 
   const {
     cart,
+    selectedCounterId,
     selectedCustomerId,
     selectedPatientId,
     selectedPrescriptionId,
@@ -135,7 +148,9 @@ export function PosPage() {
     incrementItem,
     decrementItem,
     removeItem,
+    setItemDiscount,
     clearCart,
+    setSelectedCounterId,
     setSelectedCustomerId,
     setSelectedPatientId,
     setSelectedPrescription,
@@ -186,6 +201,10 @@ export function PosPage() {
   const [liveModalOpen, setLiveModalOpen] = useState(false)
   const [sessionModalOpen, setSessionModalOpen] = useState(false)
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
+  const [pendingLasa, setPendingLasa] = useState<{
+    product: Product
+    triggerSource: 'click' | 'barcode' | 'search_enter'
+  } | null>(null)
   const [customerDropdownOpen, setCustomerDropdownOpen] = useState(false)
   const [customerSearch, setCustomerSearch] = useState('')
   const [rxCombined, setRxCombined] = useState(
@@ -368,16 +387,32 @@ export function PosPage() {
     [activeCustomers]
   )
 
-  // Cart Calculations in BDT
+  const activeCounter = useMemo(() => resolvePosCounter(selectedCounterId), [selectedCounterId])
+
+  // Cart Calculations in BDT — strictly delegated to centralized calculations.ts
   const cartLines = useMemo(() => {
     return cart
       .map((item) => {
         const product = productMap.get(item.productId)
         if (!product) return null
+        const grossLine = roundBdt(product.sellingPrice * item.quantity)
+        const itemDiscountType = item.discountType || 'fixed'
+        const itemDiscountValue = item.discountValue ?? 0
+        const itemDiscountAmount = calculateItemDiscountAmount({
+          quantity: item.quantity,
+          unitPrice: product.sellingPrice,
+          discountType: itemDiscountType,
+          discountValue: itemDiscountValue,
+        })
+        const lineTotal = roundBdt(Math.max(0, grossLine - itemDiscountAmount))
         return {
           product,
           quantity: item.quantity,
-          lineTotal: roundMoney(product.sellingPrice * item.quantity),
+          itemDiscountType,
+          itemDiscountValue,
+          itemDiscountAmount,
+          grossLine,
+          lineTotal,
         }
       })
       .filter((x): x is NonNullable<typeof x> => x !== null)
@@ -387,43 +422,81 @@ export function PosPage() {
     () => cartLines.reduce((sum, l) => sum + l.quantity, 0),
     [cartLines]
   )
-  const subtotal = useMemo(
-    () => roundMoney(cartLines.reduce((sum, l) => sum + l.lineTotal, 0)),
-    [cartLines]
+
+  const saleTotals = useMemo(
+    () =>
+      calculateSaleTotals({
+        lines: cartLines.map((l) => ({
+          quantity: l.quantity,
+          unitPrice: l.product.sellingPrice,
+          itemDiscountAmount: l.itemDiscountAmount,
+        })),
+        discountType,
+        discountValue,
+        insuranceAmount,
+        deliveryCharge,
+        vatRate,
+        paidAmount: 0,
+      }),
+    [cartLines, discountType, discountValue, insuranceAmount, deliveryCharge, vatRate]
   )
-  const discountAmount =
-    discountType === 'percent'
-      ? roundMoney((subtotal * Math.min(100, discountValue)) / 100)
-      : roundMoney(Math.min(subtotal, discountValue))
-  const effectiveInsurance = roundMoney(
-    Math.min(Math.max(0, subtotal - discountAmount), insuranceAmount)
-  )
-  const taxableAmount = roundMoney(Math.max(0, subtotal - discountAmount - effectiveInsurance))
-  const vatAmount = roundMoney((taxableAmount * vatRate) / 100)
-  const grandTotal = roundMoney(taxableAmount + vatAmount + deliveryCharge)
+
+  const subtotal = saleTotals.subtotal
+  const itemDiscountsTotal = saleTotals.itemDiscountsTotal
+  const discountAmount = saleTotals.totalDiscountAmount
+  const effectiveInsurance = saleTotals.insuranceAmount
+  const vatAmount = saleTotals.vatAmount
+  const grandTotal = saleTotals.grandTotal
 
   const unreadAlerts = notifications.filter((n) => !n.read).length
 
-  const handleAddProduct = (product: Product) => {
+  const commitAddProductToCart = (product: Product): boolean => {
     const stockInfo = sellableStockMap.get(product.id)
-    if (!product.isService) {
-      if (stockInfo?.expiredOnly) {
-        toast.error(`"${product.name}" is expired and blocked from POS sales.`)
-        return
-      }
-      if (!stockInfo || stockInfo.stock <= 0) {
-        toast.error(`"${product.name}" is out of stock.`)
-        return
-      }
-    }
     const res = addItem(product.id, product.isService ? undefined : stockInfo?.stock)
     if (!res.ok && res.reason) {
       toast.warning(res.reason)
-      return
+      return false
     }
     // Auto-expand the right checkout panel when adding a product or scanning a barcode while collapsed
     if (!isCheckoutOpen) {
       setIsCheckoutOpen(true)
+    }
+    return true
+  }
+
+  const handleAddProduct = (
+    product: Product,
+    triggerSource: 'click' | 'barcode' | 'search_enter' = 'click'
+  ): boolean => {
+    const stockInfo = sellableStockMap.get(product.id)
+    if (!product.isService) {
+      if (stockInfo?.expiredOnly) {
+        toast.error(`"${product.name}" is expired and blocked from POS sales.`)
+        return false
+      }
+      if (!stockInfo || stockInfo.stock <= 0) {
+        toast.error(`"${product.name}" is out of stock.`)
+        return false
+      }
+    }
+    // LASA Clinical Safety interception: never insert into cart before explicit confirmation
+    if (isLasaProduct(product)) {
+      if (scanModalOpen) setScanModalOpen(false)
+      setPendingLasa({ product, triggerSource })
+      return false
+    }
+    return commitAddProductToCart(product)
+  }
+
+  const handleConfirmLasa = async (
+    product: Product,
+    triggerSource: 'click' | 'barcode' | 'search_enter'
+  ) => {
+    await recordLasaSafetyConfirmation({ product, triggerSource })
+    const added = commitAddProductToCart(product)
+    setPendingLasa(null)
+    if (added) {
+      toast.success(`LASA verified & added: ${product.tallManName || product.name}`)
     }
   }
 
@@ -434,8 +507,10 @@ export function PosPage() {
       (p) => p.barcode.toLowerCase() === clean || p.sku.toLowerCase() === clean
     )
     if (match) {
-      handleAddProduct(match)
-      toast.success(`Scanned: ${match.name}`)
+      const addedImmediately = handleAddProduct(match, 'barcode')
+      if (addedImmediately) {
+        toast.success(`Scanned: ${match.name}`)
+      }
       return true
     }
     toast.error(`No product found for barcode/SKU "${code.trim()}"`)
@@ -447,17 +522,19 @@ export function PosPage() {
       const exact = activeProducts.find(
         (p) =>
           p.barcode.toLowerCase() === searchQuery.trim().toLowerCase() ||
-          p.sku.toLowerCase().includes(searchQuery.trim().toLowerCase()) &&
-            p.sku.toLowerCase() === searchQuery.trim().toLowerCase()
+          (p.sku.toLowerCase().includes(searchQuery.trim().toLowerCase()) &&
+            p.sku.toLowerCase() === searchQuery.trim().toLowerCase())
       )
       if (exact) {
         e.preventDefault()
-        handleAddProduct(exact)
+        const addedImmediately = handleAddProduct(exact, 'search_enter')
         setSearchQuery('')
-        toast.success(`Added ${exact.name} via barcode/SKU`)
+        if (addedImmediately) {
+          toast.success(`Added ${exact.name} via barcode/SKU`)
+        }
       } else if (filteredProducts.length === 1) {
         e.preventDefault()
-        handleAddProduct(filteredProducts[0])
+        handleAddProduct(filteredProducts[0], 'search_enter')
         setSearchQuery('')
       }
     }
@@ -757,6 +834,32 @@ export function PosPage() {
         )}
       </div>
 
+      {/* FIVE-COUNTER POS SELECTOR */}
+      <div className="px-4 py-2 border-b border-[#E5EAF0] bg-[#F8FAFC]/70 shrink-0">
+        <div className="flex items-center gap-2">
+          <Store className="h-3.5 w-3.5 text-[#328CC6] shrink-0" />
+          <label
+            htmlFor="pos-counter-select"
+            className="text-[11px] font-semibold text-[#5A6577] shrink-0"
+          >
+            Counter
+          </label>
+          <Select
+            id="pos-counter-select"
+            aria-label="Active POS Counter"
+            value={activeCounter.id}
+            onChange={(e) => setSelectedCounterId(e.target.value)}
+            className="h-8 flex-1 text-xs bg-white"
+          >
+            {FIVE_COUNTERS.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </Select>
+        </div>
+      </div>
+
       {/* PRESCRIPTION REF / DOCTOR NAME + ATTACHMENT BUTTON */}
       <div className="px-4 py-2 border-b border-[#E5EAF0] shrink-0">
         <div className="flex items-center gap-1.5">
@@ -824,68 +927,139 @@ export function PosPage() {
             </p>
           </div>
         ) : (
-          cartLines.map(({ product, quantity, lineTotal }) => {
-            const maxStock = product.isService
-              ? undefined
-              : (sellableStockMap.get(product.id)?.stock ?? product.stock)
-            return (
-              <div key={product.id} className="py-2.5 flex items-center gap-2">
-                <img
-                  src={product.imageUrl}
-                  alt={product.name}
-                  className="h-9 w-9 rounded border border-[#E5EAF0] bg-[#F8FAFC] object-contain p-0.5 shrink-0"
-                />
-                <div className="flex-1 min-w-0">
-                  <div className="text-xs font-semibold text-[#202B3C] truncate">
-                    {product.name}
+          cartLines.map(
+            ({
+              product,
+              quantity,
+              itemDiscountType,
+              itemDiscountValue,
+              itemDiscountAmount,
+              grossLine,
+              lineTotal,
+            }) => {
+              const maxStock = product.isService
+                ? undefined
+                : (sellableStockMap.get(product.id)?.stock ?? product.stock)
+              return (
+                <div key={product.id} className="py-2.5 space-y-1.5">
+                  <div className="flex items-center gap-2">
+                    <img
+                      src={product.imageUrl}
+                      alt={product.name}
+                      className="h-9 w-9 rounded border border-[#E5EAF0] bg-[#F8FAFC] object-contain p-0.5 shrink-0"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-xs font-semibold text-[#202B3C] truncate flex items-center gap-1">
+                        <span className="truncate">{product.name}</span>
+                        {product.isLasa && (
+                          <span className="shrink-0 rounded bg-[#FDECEC] px-1 py-0.2 text-[9px] font-bold text-[#D94B4B]">
+                            LASA
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-[#7B8494] truncate">
+                        {product.sku} • {formatCurrency(product.sellingPrice)}/{product.unit}
+                      </div>
+                    </div>
+
+                    {/* Quantity Stepper */}
+                    <div className="inline-flex items-center rounded-md border border-[#E5EAF0] bg-white h-7 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => decrementItem(product.id)}
+                        className="h-full w-6 flex items-center justify-center text-[#5A6577] hover:bg-[#F1F5F9] hover:text-[#202B3C] cursor-pointer"
+                        aria-label={`Decrease quantity for ${product.name}`}
+                      >
+                        <Minus className="h-3 w-3" />
+                      </button>
+                      <span className="w-6 text-center text-xs font-semibold text-[#202B3C]">
+                        {quantity}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = incrementItem(product.id, maxStock)
+                          if (!res.ok && res.reason) toast.warning(res.reason)
+                        }}
+                        className="h-full w-6 flex items-center justify-center text-[#5A6577] hover:bg-[#F1F5F9] hover:text-[#202B3C] cursor-pointer"
+                        aria-label={`Increase quantity for ${product.name}`}
+                      >
+                        <Plus className="h-3 w-3" />
+                      </button>
+                    </div>
+
+                    {/* Line Total in BDT */}
+                    <div className="w-[74px] text-right shrink-0">
+                      <div className="text-xs font-bold text-[#328CC6]">
+                        {formatCurrency(lineTotal)}
+                      </div>
+                      {itemDiscountAmount > 0 && (
+                        <div className="text-[9.5px] text-[#7B8494] line-through">
+                          {formatCurrency(grossLine)}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Remove Item */}
+                    <button
+                      type="button"
+                      onClick={() => removeItem(product.id)}
+                      className="p-1 text-[#94A3B8] hover:text-[#D94B4B] cursor-pointer shrink-0"
+                      title="Remove item"
+                      aria-label={`Remove ${product.name}`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
                   </div>
-                  <div className="text-[10px] text-[#7B8494] truncate">{product.sku}</div>
-                </div>
 
-                {/* Quantity Stepper */}
-                <div className="inline-flex items-center rounded-md border border-[#E5EAF0] bg-white h-7 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => decrementItem(product.id)}
-                    className="h-full w-6 flex items-center justify-center text-[#5A6577] hover:bg-[#F1F5F9] hover:text-[#202B3C] cursor-pointer"
-                    aria-label={`Decrease quantity for ${product.name}`}
-                  >
-                    <Minus className="h-3 w-3" />
-                  </button>
-                  <span className="w-6 text-center text-xs font-semibold text-[#202B3C]">
-                    {quantity}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const res = incrementItem(product.id, maxStock)
-                      if (!res.ok && res.reason) toast.warning(res.reason)
-                    }}
-                    className="h-full w-6 flex items-center justify-center text-[#5A6577] hover:bg-[#F1F5F9] hover:text-[#202B3C] cursor-pointer"
-                    aria-label={`Increase quantity for ${product.name}`}
-                  >
-                    <Plus className="h-3 w-3" />
-                  </button>
+                  {/* Per-Item Discount Control (Fixed ৳ or Percent %) */}
+                  <div className="flex items-center justify-between gap-2 pl-11">
+                    <div className="flex items-center gap-1">
+                      <span className="text-[10px] font-medium text-[#7B8494]">Item Disc:</span>
+                      <select
+                        aria-label={`Item discount type for ${product.name}`}
+                        value={itemDiscountType}
+                        onChange={(e) =>
+                          setItemDiscount(
+                            product.id,
+                            e.target.value as 'fixed' | 'percent',
+                            itemDiscountValue
+                          )
+                        }
+                        className="h-6 rounded border border-[#E5EAF0] bg-[#F8FAFC] px-1 text-[10px] font-semibold text-[#202B3C] focus:outline-none focus:border-[#328CC6]"
+                      >
+                        <option value="fixed">৳</option>
+                        <option value="percent">%</option>
+                      </select>
+                      <input
+                        type="number"
+                        min="0"
+                        max={itemDiscountType === 'percent' ? 100 : grossLine}
+                        step={itemDiscountType === 'percent' ? '1' : '1'}
+                        aria-label={`Item discount value for ${product.name}`}
+                        value={itemDiscountValue === 0 ? '' : itemDiscountValue}
+                        placeholder="0"
+                        onChange={(e) => {
+                          const raw = Number(e.target.value)
+                          setItemDiscount(
+                            product.id,
+                            itemDiscountType,
+                            Number.isFinite(raw) && raw > 0 ? raw : 0
+                          )
+                        }}
+                        className="w-16 h-6 rounded border border-[#E5EAF0] bg-white px-1.5 text-right text-[11px] font-medium text-[#202B3C] focus:outline-none focus:border-[#328CC6]"
+                      />
+                    </div>
+                    {itemDiscountAmount > 0 && (
+                      <span className="text-[10px] font-semibold text-[#299D50]">
+                        -{formatCurrency(itemDiscountAmount)}
+                      </span>
+                    )}
+                  </div>
                 </div>
-
-                {/* Line Total in BDT */}
-                <div className="w-[70px] text-right text-xs font-bold text-[#328CC6] shrink-0">
-                  {formatCurrency(lineTotal)}
-                </div>
-
-                {/* Remove Item */}
-                <button
-                  type="button"
-                  onClick={() => removeItem(product.id)}
-                  className="p-1 text-[#94A3B8] hover:text-[#D94B4B] cursor-pointer shrink-0"
-                  title="Remove item"
-                  aria-label={`Remove ${product.name}`}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )
-          })
+              )
+            }
+          )
         )}
       </ElasticScrollContainer>
 
@@ -1299,12 +1473,20 @@ export function PosPage() {
                           loading="lazy"
                         />
 
-                        {product.prescriptionRequired && (
-                          <span className="absolute top-1 left-1 inline-flex items-center gap-0.5 rounded bg-[#D94B4B] px-1.5 py-0.5 text-[9.5px] font-bold text-white leading-none shadow-xs">
-                            <FileText className="h-2.5 w-2.5" />
-                            Rx
-                          </span>
-                        )}
+                        <div className="absolute top-1 left-1 flex flex-col gap-1">
+                          {product.prescriptionRequired && (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-[#D94B4B] px-1.5 py-0.5 text-[9.5px] font-bold text-white leading-none shadow-xs">
+                              <FileText className="h-2.5 w-2.5" />
+                              Rx
+                            </span>
+                          )}
+                          {product.isLasa && (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-[#B91C1C] px-1.5 py-0.5 text-[9.5px] font-bold text-white leading-none shadow-xs">
+                              <ShieldAlert className="h-2.5 w-2.5" />
+                              LASA
+                            </span>
+                          )}
+                        </div>
 
                         {product.isService ? (
                           <span className="absolute top-1 right-1 rounded bg-[#328CC6] px-1.5 py-0.5 text-[9.5px] font-bold text-white leading-none">
@@ -1527,6 +1709,13 @@ export function PosPage() {
           }
         }}
       />
+      <LasaSafetyModal
+        product={pendingLasa?.product ?? null}
+        triggerSource={pendingLasa?.triggerSource ?? 'click'}
+        staffName={activeStaff?.name || 'Dr. Mahmudul Hasan'}
+        onCancel={() => setPendingLasa(null)}
+        onConfirm={handleConfirmLasa}
+      />
       <PosCheckoutModal
         open={checkoutOpen}
         onOpenChange={setCheckoutOpen}
@@ -1536,8 +1725,15 @@ export function PosPage() {
         doctorId={selectedDoctorId}
         prescriptionRef={prescriptionRef}
         doctorName={doctorName}
-        cartItems={cart}
+        counterId={activeCounter.id}
+        counterName={activeCounter.name}
+        cartItems={cartLines.map((l) => ({
+          productId: l.product.id,
+          quantity: l.quantity,
+          itemDiscountAmount: l.itemDiscountAmount,
+        }))}
         subtotal={subtotal}
+        itemDiscountsTotal={itemDiscountsTotal}
         discountType={discountType}
         discountValue={discountValue}
         discountAmount={discountAmount}

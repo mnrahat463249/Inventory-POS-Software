@@ -68,6 +68,10 @@ export function ProductFormModal({
       prescriptionRequired: false,
       productType: 'pharmacy',
       isService: false,
+      isLasa: false,
+      tallManName: '',
+      lasaPairName: '',
+      lasaWarningNote: '',
       vatRate: settings?.pos.vatRate ?? 0,
       imageUrl: '',
       status: 'active',
@@ -101,6 +105,10 @@ export function ProductFormModal({
         prescriptionRequired: product.prescriptionRequired,
         productType: getEffectiveProductType(product),
         isService: Boolean(product.isService),
+        isLasa: Boolean(product.isLasa),
+        tallManName: product.tallManName || '',
+        lasaPairName: product.lasaPairName || '',
+        lasaWarningNote: product.lasaWarningNote || '',
         vatRate: product.vatRate,
         imageUrl: product.imageUrl,
         status: product.status === 'deleted' ? 'active' : product.status,
@@ -136,6 +144,10 @@ export function ProductFormModal({
         prescriptionRequired: false,
         productType: 'pharmacy',
         isService: false,
+        isLasa: false,
+        tallManName: '',
+        lasaPairName: '',
+        lasaWarningNote: '',
         vatRate: 0,
         imageUrl: '',
         status: 'active',
@@ -194,6 +206,10 @@ export function ProductFormModal({
         barcode: (values.barcode || '').trim(),
         mrp: parsedMrp,
         maxStock: parsedMaxStock,
+        isLasa: Boolean(values.isLasa),
+        tallManName: values.isLasa ? (values.tallManName || '').trim() || undefined : undefined,
+        lasaPairName: values.isLasa ? (values.lasaPairName || '').trim() || undefined : undefined,
+        lasaWarningNote: values.isLasa ? (values.lasaWarningNote || '').trim() || undefined : undefined,
         imageUrl: imagePreview,
       }
       if (product) {
@@ -491,6 +507,44 @@ export function ProductFormModal({
             />
             Clinical Service (Non-stock item)
           </label>
+          <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#D94B4B] cursor-pointer">
+            <input
+              type="checkbox"
+              {...register('isLasa')}
+              className="h-4 w-4 rounded border-[#CBD5E1] accent-[#D94B4B]"
+            />
+            LASA High-Alert Medicine (Look-Alike, Sound-Alike)
+          </label>
+        </div>
+
+        {/* Explicit LASA Clinical Safety Configuration */}
+        <div className="rounded-lg border border-[#F3C6C6] bg-[#FEF2F2]/50 p-3 space-y-2.5">
+          <div className="text-[11px] font-bold text-[#991B1B]">
+            LASA Clinical Safety Details (Only enforced when LASA checkbox above is checked)
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <Label>Tall-Man Lettering Name</Label>
+              <Input
+                {...register('tallManName')}
+                placeholder="e.g. cefoTAXIME 1g IV"
+              />
+            </div>
+            <div>
+              <Label>Look-Alike / Sound-Alike Pair</Label>
+              <Input
+                {...register('lasaPairName')}
+                placeholder="e.g. cefuROXIME 750mg IV"
+              />
+            </div>
+          </div>
+          <div>
+            <Label>LASA Warning Note</Label>
+            <Input
+              {...register('lasaWarningNote')}
+              placeholder="e.g. Verify strength and vial color before dispensing."
+            />
+          </div>
         </div>
 
         <div>

@@ -1175,3 +1175,101 @@ export function calculateExpirySummary(
   }
 }
 
+/* ============================================================================
+ * STEP 5 — LASA CLINICAL SAFETY, FIVE-COUNTER RESOLUTION & ITEM-WISE DISCOUNTS
+ * ========================================================================== */
+
+/**
+ * Resolves a valid counter from FIVE_COUNTERS, falling back to Counter 1 for new POS sessions.
+ * Never retroactively alters historical sales.
+ */
+export function resolvePosCounter(counterId?: string): { id: string; name: string } {
+  const match = FIVE_COUNTERS.find((c) => c.id === counterId)
+  return match ?? FIVE_COUNTERS[0]
+}
+
+/**
+ * Explicitly checks whether a product is flagged as a LASA (Look-Alike, Sound-Alike) medicine.
+ * Never guesses or auto-flags ordinary medicines.
+ */
+export function isLasaProduct(product: Pick<Product, 'isLasa'>): boolean {
+  return Boolean(product.isLasa)
+}
+
+export interface LasaAuditPayload {
+  module: 'LASA_SAFETY'
+  action: string
+  details: string
+  metadata: {
+    productId: string
+    productName: string
+    sku: string
+    barcode: string
+    tallManName: string
+    lasaPairName: string
+    shelfLocation: string
+    triggerSource: 'click' | 'barcode' | 'search_enter'
+    confirmedAt: string
+  }
+}
+
+/**
+ * Builds the deterministic LASA clinical safety confirmation audit payload.
+ */
+export function buildLasaAuditPayload(params: {
+  product: Pick<
+    Product,
+    'id' | 'name' | 'sku' | 'barcode' | 'tallManName' | 'lasaPairName' | 'shelfLocation' | 'batchNumber'
+  >
+  staffName: string
+  triggerSource: 'click' | 'barcode' | 'search_enter'
+  confirmedAt: string
+}): LasaAuditPayload {
+  const tallMan = (params.product.tallManName || params.product.name).trim()
+  const pair = (params.product.lasaPairName || 'Look-Alike / Sound-Alike Pair').trim()
+  const shelf = (params.product.shelfLocation || params.product.batchNumber || 'Unassigned').trim()
+  return {
+    module: 'LASA_SAFETY',
+    action: 'Verified LASA Strength & Added to Cart',
+    details: `LASA Verified by ${params.staffName}: ${tallMan} (${params.product.sku}) vs ${pair} | Shelf: ${shelf} | Trigger: ${params.triggerSource}`,
+    metadata: {
+      productId: params.product.id,
+      productName: params.product.name,
+      sku: params.product.sku,
+      barcode: params.product.barcode || '',
+      tallManName: tallMan,
+      lasaPairName: pair,
+      shelfLocation: shelf,
+      triggerSource: params.triggerSource,
+      confirmedAt: params.confirmedAt,
+    },
+  }
+}
+
+/**
+ * Computes exact BDT item-wise discount amount for a single POS cart line,
+ * supporting both fixed (৳) and percentage (%) discounts while strictly preventing
+ * negative discounts or negative line totals.
+ */
+export function calculateItemDiscountAmount(params: {
+  quantity: number
+  unitPrice: number
+  discountType?: 'fixed' | 'percent'
+  discountValue?: number
+}): number {
+  const qty = Math.max(0, Number(params.quantity) || 0)
+  const price = Math.max(0, Number(params.unitPrice) || 0)
+  const lineGross = roundBdt(qty * price)
+  if (lineGross <= 0) return 0
+
+  const rawVal = Number(params.discountValue)
+  if (!Number.isFinite(rawVal) || rawVal <= 0) return 0
+
+  if (params.discountType === 'percent') {
+    const pct = Math.min(100, rawVal)
+    return roundBdt((lineGross * pct) / 100)
+  }
+
+  return roundBdt(Math.min(lineGross, rawVal))
+}
+

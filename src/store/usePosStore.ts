@@ -4,10 +4,13 @@ import { persist } from 'zustand/middleware'
 export interface PosCartItem {
   productId: string
   quantity: number
+  discountType?: 'fixed' | 'percent'
+  discountValue?: number
 }
 
 interface PosState {
   cart: PosCartItem[]
+  selectedCounterId: string
   selectedCustomerId: string
   selectedPatientId: string | null
   selectedPrescriptionId: string | null
@@ -24,7 +27,9 @@ interface PosState {
   incrementItem: (productId: string, maxStock?: number) => { ok: boolean; reason?: string }
   decrementItem: (productId: string) => void
   removeItem: (productId: string) => void
+  setItemDiscount: (productId: string, discountType: 'fixed' | 'percent', discountValue: number) => void
   clearCart: () => void
+  setSelectedCounterId: (counterId: string) => void
   setSelectedCustomerId: (id: string) => void
   setSelectedPatientId: (id: string | null) => void
   setSelectedPrescription: (params: {
@@ -59,6 +64,7 @@ export const usePosStore = create<PosState>()(
   persist(
     (set, get) => ({
       cart: [],
+      selectedCounterId: 'counter-1',
       selectedCustomerId: 'cust-walkin',
       selectedPatientId: null,
       selectedPrescriptionId: null,
@@ -130,6 +136,21 @@ export const usePosStore = create<PosState>()(
         set((state) => ({
           cart: state.cart.filter((i) => i.productId !== productId),
         })),
+
+      setItemDiscount: (productId, discountType, discountValue) =>
+        set((state) => {
+          const safeVal = Number.isFinite(discountValue) ? Math.max(0, discountValue) : 0
+          const normalizedVal = discountType === 'percent' ? Math.min(100, safeVal) : safeVal
+          return {
+            cart: state.cart.map((i) =>
+              i.productId === productId
+                ? { ...i, discountType, discountValue: normalizedVal }
+                : i
+            ),
+          }
+        }),
+
+      setSelectedCounterId: (counterId) => set({ selectedCounterId: counterId }),
 
       clearCart: () =>
         set({
