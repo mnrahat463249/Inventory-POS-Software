@@ -160,6 +160,16 @@ export interface SplitPaymentEntry {
   transactionRef?: string
 }
 
+export interface BatchAllocation {
+  batchId: string
+  batchNumber: string
+  expiryDate: string
+  quantity: number
+  purchasePrice?: number
+  sellingPrice?: number
+  returnedQuantity?: number
+}
+
 export interface SaleItem {
   id: string
   saleId: string
@@ -175,12 +185,7 @@ export interface SaleItem {
   vatRate: number
   vatAmount: number
   lineTotal: number
-  batchAllocations: {
-    batchId: string
-    batchNumber: string
-    expiryDate: string
-    quantity: number
-  }[]
+  batchAllocations: BatchAllocation[]
   returnedQuantity: number
 }
 
@@ -214,7 +219,12 @@ export interface Sale {
   splitPayments?: SplitPaymentEntry[]
   transactionRef?: string
   paymentStatus: PaymentStatus
-  status: 'completed' | 'returned' | 'partial_return'
+  status: 'completed' | 'returned' | 'partial_return' | 'cancelled'
+  counterId?: string
+  counterName?: string
+  returnedSubtotal?: number
+  returnedVatAmount?: number
+  returnedTotal?: number
   notes?: string
   cashierId: string
   cashierName: string
@@ -437,7 +447,18 @@ export interface ReturnRecord {
     quantity: number
     unitAmount: number
     lineTotal: number
+    subtotalAmount?: number
+    vatAmount?: number
+    discountProrated?: number
+    restockedBatches?: {
+      batchId: string
+      batchNumber: string
+      quantity: number
+    }[]
   }[]
+  subtotalAmount?: number
+  vatAmount?: number
+  discountProrated?: number
   totalAmount: number
   refundMethod: Exclude<PaymentMethod, 'split'>
   reason: string
@@ -518,6 +539,12 @@ export interface AppSettings {
     profileName: string
     profileEmail: string
     profilePhone: string
+  }
+  sequences?: {
+    lastInvoiceSeq?: number
+    lastPurchaseSeq?: number
+    lastReturnSeq?: number
+    lastPaymentSeq?: number
   }
   updatedAt: string
 }

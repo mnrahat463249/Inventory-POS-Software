@@ -9,11 +9,17 @@ import {
   usePayments,
   useProducts,
   usePurchases,
+  useReturns,
   useSaleItems,
   useSales,
   useSettings,
   useSuppliers,
 } from '@/hooks/useData'
+import {
+  calculateBatchInventoryValuation,
+  calculatePeriodFinancialMetrics,
+  calculateSaleItemNetCogs,
+} from '@/utils/calculations'
 import { formatCurrency, roundMoney } from '@/utils/currency'
 import { formatDate, formatDateTime, isExpiredDate, isExpiringSoonDate } from '@/utils/date'
 import { exportToCsv } from '@/utils/export'
@@ -61,6 +67,7 @@ export function ReportsPage() {
   const customers = useCustomers()
   const suppliers = useSuppliers()
   const payments = usePayments()
+  const returns = useReturns()
   const settings = useSettings()
 
   const [activeReport, setActiveReport] = useState<ReportId>('daily_sales')
@@ -136,7 +143,7 @@ export function ReportsPage() {
           const row = map.get(i.productId) || { product: i.productName, sku: i.sku, qty: 0, revenue: 0, cost: 0, profit: 0 }
           row.qty += qty
           row.revenue = roundMoney(row.revenue + qty * i.unitPrice)
-          row.cost = roundMoney(row.cost + qty * i.purchasePrice)
+          row.cost = roundMoney(row.cost + calculateSaleItemNetCogs(i))
           row.profit = roundMoney(row.revenue - row.cost)
           map.set(i.productId, row)
         }
@@ -207,27 +214,42 @@ export function ReportsPage() {
 
       case 'stock_valuation': {
         const list = products.filter((p) => !p.isService)
+        const activeBatchesByProduct = new Map<string, typeof batches>()
+        for (const b of batches) {
+          if (b.quantity <= 0 || b.status !== 'active' || isExpiredDate(b.expiryDate)) continue
+          const arr = activeBatchesByProduct.get(b.productId) || []
+          arr.push(b)
+          activeBatchesByProduct.set(b.productId, arr)
+        }
         return {
-          columns: ['Product', 'Stock', 'Cost / Unit', 'Sell / Unit', 'Total Cost (BDT)', 'Retail Value (BDT)', 'Est. Margin'],
+          columns: ['Product', 'Stock', 'Avg Batch Cost', 'Avg Retail / Unit', 'Total Batch Cost (BDT)', 'Retail Value (BDT)', 'Est. Margin'],
           rows: list.map((p) => {
-            const c = roundMoney(p.stock * p.purchasePrice)
-            const r = roundMoney(p.stock * p.sellingPrice)
+            const pBatches = activeBatchesByProduct.get(p.id) || []
+            const qty = pBatches.reduce((sum, b) => sum + b.quantity, 0)
+            const c = roundMoney(pBatches.reduce((sum, b) => sum + b.quantity * b.purchasePrice, 0))
+            const r = roundMoney(pBatches.reduce((sum, b) => sum + b.quantity * b.sellingPrice, 0))
+            const avgCost = qty > 0 ? roundMoney(c / qty) : p.purchasePrice
+            const avgRetail = qty > 0 ? roundMoney(r / qty) : p.sellingPrice
             return [
               p.name,
-              `${p.stock} ${p.unit}`,
-              formatCurrency(p.purchasePrice),
-              formatCurrency(p.sellingPrice),
+              `${qty} ${p.unit}`,
+              formatCurrency(avgCost),
+              formatCurrency(avgRetail),
               formatCurrency(c),
               formatCurrency(r),
               formatCurrency(r - c),
             ]
           }),
-          csvRows: list.map((p) => ({
-            Product: p.name,
-            Stock: p.stock,
-            CostValueBDT: roundMoney(p.stock * p.purchasePrice),
-            RetailValueBDT: roundMoney(p.stock * p.sellingPrice),
-          })),
+          csvRows: list.map((p) => {
+            const pBatches = activeBatchesByProduct.get(p.id) || []
+            const qty = pBatches.reduce((sum, b) => sum + b.quantity, 0)
+            return {
+              Product: p.name,
+              Stock: qty,
+              CostValueBDT: roundMoney(pBatches.reduce((sum, b) => sum + b.quantity * b.purchasePrice, 0)),
+              RetailValueBDT: roundMoney(pBatches.reduce((sum, b) => sum + b.quantity * b.sellingPrice, 0)),
+            }
+          }),
         }
       }
 
@@ -260,26 +282,27 @@ export function ReportsPage() {
       }
 
       case 'profit_loss': {
-        const revenue = roundMoney(filteredSales.reduce((s, x) => s + x.grandTotal, 0))
-        const vatCollected = roundMoney(filteredSales.reduce((s, x) => s + x.vatAmount, 0))
-        const netSales = roundMoney(revenue - vatCollected)
-        const validIds = new Set(filteredSales.map((s) => s.id))
-        const cogs = roundMoney(
-          saleItems
-            .filter((i) => validIds.has(i.saleId))
-            .reduce((s, i) => s + Math.max(0, i.quantity - i.returnedQuantity) * i.purchasePrice, 0)
-        )
-        const grossProfit = roundMoney(netSales - cogs)
-        const totalExp = roundMoney(filteredExpenses.reduce((s, e) => s + e.amount, 0))
-        const netProfit = roundMoney(grossProfit - totalExp)
+        const metrics = calculatePeriodFinancialMetrics({
+          sales,
+          saleItems,
+          returns,
+          expenses,
+          dateFrom: dateFrom || undefined,
+          dateTo: dateTo || undefined,
+        })
+        const batchVal = calculateBatchInventoryValuation(batches, products, expiryDays)
         const rows = [
-          { LineItem: 'Gross Sales Revenue (Incl. VAT)', AmountBDT: revenue },
-          { LineItem: 'Less: VAT Collected', AmountBDT: -vatCollected },
-          { LineItem: 'Net Sales Revenue', AmountBDT: netSales },
-          { LineItem: 'Less: Cost of Goods Sold (COGS)', AmountBDT: -cogs },
-          { LineItem: 'Gross Profit', AmountBDT: grossProfit },
-          { LineItem: 'Less: Operating Expenses', AmountBDT: -totalExp },
-          { LineItem: 'Net Operating Profit / (Loss)', AmountBDT: netProfit },
+          { LineItem: 'Gross Merchandise Sales (After Discounts, Ex-VAT)', AmountBDT: metrics.grossSalesBeforeReturns },
+          { LineItem: 'Less: Customer Sales Returns (Ex-VAT)', AmountBDT: -metrics.returnSubtotal },
+          { LineItem: 'Net Sales Revenue (Ex-VAT)', AmountBDT: metrics.netSalesRevenue },
+          { LineItem: 'Less: Batch-Level Cost of Goods Sold (COGS)', AmountBDT: -metrics.netTradePriceCost },
+          { LineItem: 'Gross Profit', AmountBDT: metrics.grossProfit },
+          { LineItem: 'Less: Operating Expenses', AmountBDT: -metrics.operatingExpenses },
+          { LineItem: 'Net Operating Profit / (Loss)', AmountBDT: metrics.netProfit },
+          { LineItem: 'Sales VAT Collected', AmountBDT: metrics.salesVat },
+          { LineItem: 'Less: Return VAT Refunded', AmountBDT: -metrics.returnVat },
+          { LineItem: 'Net VAT Payable', AmountBDT: metrics.netVatPayable },
+          { LineItem: 'Active Sellable Inventory Valuation (Batch Cost)', AmountBDT: batchVal.sellableCostValue },
         ]
         return {
           columns: ['Profit & Loss Line Item', 'Amount (BDT ৳)'],

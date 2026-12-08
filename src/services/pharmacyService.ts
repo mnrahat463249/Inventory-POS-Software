@@ -1,4 +1,12 @@
 import { db, repositories } from '@/repositories'
+import {
+  calculateReturnLineBreakdown,
+  calculateSaleItemNetCogs,
+  calculateSaleTotals,
+  calculateWeightedBatchUnitCost,
+  computeMultiBatchRestockPlan,
+  roundBdt,
+} from '@/utils/calculations'
 import { roundMoney } from '@/utils/currency'
 import { isExpiredDate, isExpiringSoonDate } from '@/utils/date'
 import { createMedicineSvg } from '@/utils/image'
@@ -6,6 +14,7 @@ import type {
   ActivityLog,
   AppSettings,
   Batch,
+  BatchAllocation,
   Brand,
   Category,
   Customer,
@@ -511,7 +520,7 @@ export async function computeFefoAllocation(
   requestedQty: number,
   blockExpired = true
 ): Promise<{
-  allocations: { batchId: string; batchNumber: string; expiryDate: string; quantity: number }[]
+  allocations: BatchAllocation[]
   availableSellable: number
 }> {
   const product = await repositories.products.getById(productId)
@@ -524,6 +533,9 @@ export async function computeFefoAllocation(
           batchNumber: product.batchNumber || 'SVC',
           expiryDate: product.expiryDate,
           quantity: requestedQty,
+          purchasePrice: product.purchasePrice,
+          sellingPrice: product.sellingPrice,
+          returnedQuantity: 0,
         },
       ],
       availableSellable: 999999,
@@ -555,7 +567,7 @@ export async function computeFefoAllocation(
     )
   }
 
-  const allocations: { batchId: string; batchNumber: string; expiryDate: string; quantity: number }[] = []
+  const allocations: BatchAllocation[] = []
   let remaining = requestedQty
   for (const batch of eligible) {
     if (remaining <= 0) break
@@ -565,11 +577,21 @@ export async function computeFefoAllocation(
       batchNumber: batch.batchNumber,
       expiryDate: batch.expiryDate,
       quantity: take,
+      purchasePrice: batch.purchasePrice,
+      sellingPrice: batch.sellingPrice,
+      returnedQuantity: 0,
     })
     remaining -= take
   }
 
   return { allocations, availableSellable }
+}
+
+function parseTrailingSequence(code: string): number {
+  const match = code.match(/(\d+)$/)
+  if (!match) return 0
+  const parsed = Number.parseInt(match[1], 10)
+  return Number.isFinite(parsed) ? parsed : 0
 }
 
 /* ============================================================================
@@ -583,7 +605,9 @@ export interface CheckoutPayload {
   doctorId?: string | null
   prescriptionRef?: string
   doctorName?: string
-  items: { productId: string; quantity: number }[]
+  counterId?: string
+  counterName?: string
+  items: { productId: string; quantity: number; itemDiscountAmount?: number }[]
   discountType: 'fixed' | 'percent'
   discountValue: number
   insuranceProvider?: string
@@ -604,137 +628,169 @@ export async function completePosCheckout(
     throw new Error('Cart is empty. Add at least one product to checkout.')
   }
 
-  const [settings, customer, patient, doctor, actor, existingSalesCount] = await Promise.all([
+  const [settings, customer, patient, doctor, actor] = await Promise.all([
     repositories.settings.getById('app_settings'),
     repositories.customers.getById(payload.customerId),
     payload.patientId ? repositories.patients.getById(payload.patientId) : Promise.resolve(undefined),
     payload.doctorId ? repositories.doctors.getById(payload.doctorId) : Promise.resolve(undefined),
     getActiveActor(),
-    repositories.sales.count(),
   ])
 
   const blockExpired = settings?.inventory.blockExpiredSales ?? true
   const invoicePrefix = settings?.store.invoicePrefix || 'INV'
   const now = new Date().toISOString()
   const year = new Date().getFullYear()
-  const invoiceNumber = `${invoicePrefix}-${year}-${String(1001 + existingSalesCount).padStart(4, '0')}`
   const saleId = uid('sale')
 
-  // Validate stock & pre-compute FEFO allocations for every line item
+  // Validate stock & pre-compute FEFO allocations with per-batch purchase/selling prices
   const preparedLines: {
     product: Product
     quantity: number
-    allocations: { batchId: string; batchNumber: string; expiryDate: string; quantity: number }[]
+    itemDiscountAmount: number
+    allocations: BatchAllocation[]
+    weightedBatchCost: number
   }[] = []
 
-  let subtotal = 0
   for (const item of payload.items) {
     const product = await repositories.products.getById(item.productId)
     if (!product) throw new Error('One of the cart products no longer exists.')
     if (item.quantity <= 0) throw new Error(`Invalid quantity for ${product.name}.`)
 
     const { allocations } = await computeFefoAllocation(product.id, item.quantity, blockExpired)
-    preparedLines.push({ product, quantity: item.quantity, allocations })
-    subtotal = roundMoney(subtotal + product.sellingPrice * item.quantity)
+    const weightedBatchCost = calculateWeightedBatchUnitCost(allocations, product.purchasePrice)
+    preparedLines.push({
+      product,
+      quantity: item.quantity,
+      itemDiscountAmount: roundBdt(Math.max(0, item.itemDiscountAmount ?? 0)),
+      allocations,
+      weightedBatchCost,
+    })
   }
 
-  const discountAmount =
-    payload.discountType === 'percent'
-      ? roundMoney((subtotal * Math.min(100, Math.max(0, payload.discountValue))) / 100)
-      : roundMoney(Math.min(subtotal, Math.max(0, payload.discountValue)))
+  const totals = calculateSaleTotals({
+    lines: preparedLines.map((l) => ({
+      quantity: l.quantity,
+      unitPrice: l.product.sellingPrice,
+      itemDiscountAmount: l.itemDiscountAmount,
+    })),
+    discountType: payload.discountType,
+    discountValue: payload.discountValue,
+    insuranceAmount: payload.insuranceAmount,
+    deliveryCharge: payload.deliveryCharge,
+    vatRate: payload.vatRate,
+    paidAmount: payload.paidAmount,
+  })
 
-  const insuranceAmount = roundMoney(
-    Math.min(Math.max(0, subtotal - discountAmount), Math.max(0, payload.insuranceAmount))
-  )
-  const taxableAmount = roundMoney(Math.max(0, subtotal - discountAmount - insuranceAmount))
-  const vatRate = Math.max(0, payload.vatRate)
-  const vatAmount = roundMoney((taxableAmount * vatRate) / 100)
-  const deliveryCharge = roundMoney(Math.max(0, payload.deliveryCharge))
-  const grandTotal = roundMoney(taxableAmount + vatAmount + deliveryCharge)
-
-  const paidAmount = roundMoney(Math.max(0, payload.paidAmount))
-  const effectivePaid = Math.min(paidAmount, grandTotal)
-  const dueAmount = roundMoney(Math.max(0, grandTotal - effectivePaid))
-  const changeAmount = roundMoney(Math.max(0, paidAmount - grandTotal))
-
-  if (dueAmount > 0 && customer?.isDefaultWalkIn) {
+  if (totals.dueAmount > 0 && customer?.isDefaultWalkIn) {
     throw new Error(
       'Walk-in customers cannot carry a due balance. Collect full payment or select a registered customer.'
     )
   }
 
   const paymentStatus =
-    dueAmount <= 0 ? 'paid' : effectivePaid > 0 ? 'partial' : 'due'
+    totals.dueAmount <= 0 ? 'paid' : totals.effectivePaid > 0 ? 'partial' : 'due'
 
-  const sale: Sale = {
-    id: saleId,
-    invoiceNumber,
-    customerId: customer?.id || 'cust-walkin',
-    customerName: customer?.name || 'Walk-in Customer',
-    customerPhone: customer?.phone,
-    patientId: patient?.id || undefined,
-    patientName: patient?.name || undefined,
-    prescriptionId: payload.prescriptionId || undefined,
-    prescriptionRef: payload.prescriptionRef?.trim() || undefined,
-    doctorId: doctor?.id || payload.doctorId || undefined,
-    doctorName: payload.doctorName?.trim() || doctor?.name || undefined,
-    itemsCount: payload.items.reduce((sum, i) => sum + i.quantity, 0),
-    subtotal,
-    discountType: payload.discountType,
-    discountValue: payload.discountValue,
-    discountAmount,
-    insuranceProvider: payload.insuranceProvider?.trim() || undefined,
-    insuranceAmount,
-    deliveryCharge,
-    vatRate,
-    vatAmount,
-    grandTotal,
-    paidAmount: effectivePaid,
-    dueAmount,
-    changeAmount,
-    paymentMethod: payload.paymentMethod,
-    splitPayments: payload.splitPayments,
-    transactionRef: payload.transactionRef?.trim() || undefined,
-    paymentStatus,
-    status: 'completed',
-    notes: payload.notes?.trim() || undefined,
-    cashierId: actor.id,
-    cashierName: actor.name,
-    createdAt: now,
-  }
-
-  const saleItems: SaleItem[] = preparedLines.map(({ product, quantity, allocations }) => {
-    const lineSubtotal = roundMoney(product.sellingPrice * quantity)
-    const lineVat = roundMoney((lineSubtotal * vatRate) / 100)
-    return {
-      id: uid('si'),
-      saleId,
-      productId: product.id,
-      productName: product.name,
-      genericName: product.genericName,
-      sku: product.sku,
-      unit: product.unit,
-      quantity,
-      unitPrice: product.sellingPrice,
-      purchasePrice: product.purchasePrice,
-      discountAmount: 0,
-      vatRate,
-      vatAmount: lineVat,
-      lineTotal: lineSubtotal,
-      batchAllocations: allocations,
-      returnedQuantity: 0,
-    }
-  })
+  let finalizedSale!: Sale
+  let finalizedItems!: SaleItem[]
 
   await db.transaction(
     'rw',
-    [db.sales, db.saleItems, db.batches, db.products, db.stockMovements, db.customers, db.payments],
+    [db.sales, db.saleItems, db.batches, db.products, db.stockMovements, db.customers, db.payments, db.settings],
     async () => {
+      // Allocate persistent monotonic invoice sequence atomically (never collides on delete/cancel)
+      const currentSettings = await db.settings.get('app_settings')
+      const existingSales = await db.sales.toArray()
+      const maxExistingSeq = existingSales.reduce(
+        (max, s) => Math.max(max, parseTrailingSequence(s.invoiceNumber)),
+        1000
+      )
+      const storedSeq = currentSettings?.sequences?.lastInvoiceSeq ?? 1000
+      const nextInvoiceSeq = Math.max(maxExistingSeq, storedSeq) + 1
+      const invoiceNumber = `${invoicePrefix}-${year}-${String(nextInvoiceSeq).padStart(4, '0')}`
+
+      if (currentSettings) {
+        await db.settings.update('app_settings', {
+          sequences: {
+            ...(currentSettings.sequences ?? {}),
+            lastInvoiceSeq: nextInvoiceSeq,
+          },
+          updatedAt: now,
+        })
+      }
+
+      const sale: Sale = {
+        id: saleId,
+        invoiceNumber,
+        customerId: customer?.id || 'cust-walkin',
+        customerName: customer?.name || 'Walk-in Customer',
+        customerPhone: customer?.phone,
+        patientId: patient?.id || undefined,
+        patientName: patient?.name || undefined,
+        prescriptionId: payload.prescriptionId || undefined,
+        prescriptionRef: payload.prescriptionRef?.trim() || undefined,
+        doctorId: doctor?.id || payload.doctorId || undefined,
+        doctorName: payload.doctorName?.trim() || doctor?.name || undefined,
+        counterId: payload.counterId || undefined,
+        counterName: payload.counterName || undefined,
+        itemsCount: payload.items.reduce((sum, i) => sum + i.quantity, 0),
+        subtotal: totals.subtotal,
+        discountType: payload.discountType,
+        discountValue: payload.discountValue,
+        discountAmount: totals.totalDiscountAmount,
+        insuranceProvider: payload.insuranceProvider?.trim() || undefined,
+        insuranceAmount: totals.insuranceAmount,
+        deliveryCharge: totals.deliveryCharge,
+        vatRate: totals.vatRate,
+        vatAmount: totals.vatAmount,
+        grandTotal: totals.grandTotal,
+        paidAmount: totals.effectivePaid,
+        dueAmount: totals.dueAmount,
+        changeAmount: totals.changeAmount,
+        paymentMethod: payload.paymentMethod,
+        splitPayments: payload.splitPayments,
+        transactionRef: payload.transactionRef?.trim() || undefined,
+        paymentStatus,
+        status: 'completed',
+        returnedSubtotal: 0,
+        returnedVatAmount: 0,
+        returnedTotal: 0,
+        notes: payload.notes?.trim() || undefined,
+        cashierId: actor.id,
+        cashierName: actor.name,
+        createdAt: now,
+      }
+
+      const saleItems: SaleItem[] = preparedLines.map(
+        ({ product, quantity, itemDiscountAmount, allocations, weightedBatchCost }) => {
+          const lineGross = roundBdt(product.sellingPrice * quantity)
+          const netLine = roundBdt(Math.max(0, lineGross - itemDiscountAmount))
+          const lineVat = roundBdt((netLine * totals.vatRate) / 100)
+          return {
+            id: uid('si'),
+            saleId,
+            productId: product.id,
+            productName: product.name,
+            genericName: product.genericName,
+            sku: product.sku,
+            unit: product.unit,
+            quantity,
+            unitPrice: product.sellingPrice,
+            purchasePrice: weightedBatchCost,
+            discountAmount: itemDiscountAmount,
+            vatRate: totals.vatRate,
+            vatAmount: lineVat,
+            lineTotal: netLine,
+            batchAllocations: allocations,
+            returnedQuantity: 0,
+          }
+        }
+      )
+
       await db.sales.add(sale)
       await db.saleItems.bulkAdd(saleItems)
 
-      // Deduct stock per FEFO batch allocation
-      for (const { product, quantity, allocations } of preparedLines) {
+      // Deduct stock per FEFO batch allocation and record batch-accurate cost in movements
+      for (const { product, quantity, allocations, weightedBatchCost } of preparedLines) {
         if (product.isService) continue
         const prevStock = product.stock
         for (const alloc of allocations) {
@@ -748,6 +804,10 @@ export async function completePosCheckout(
           })
         }
         const nextStock = Math.max(0, prevStock - quantity)
+        const totalBatchCogs = allocations.reduce(
+          (sum, a) => roundBdt(sum + a.quantity * (a.purchasePrice ?? weightedBatchCost)),
+          0
+        )
         await db.stockMovements.add({
           id: uid('mov'),
           productId: product.id,
@@ -759,8 +819,8 @@ export async function completePosCheckout(
           quantityChange: -quantity,
           previousStock: prevStock,
           newStock: nextStock,
-          unitCost: product.purchasePrice,
-          totalValue: roundMoney(quantity * product.purchasePrice),
+          unitCost: weightedBatchCost,
+          totalValue: totalBatchCogs,
           referenceType: 'sale',
           referenceId: saleId,
           referenceNo: invoiceNumber,
@@ -773,8 +833,8 @@ export async function completePosCheckout(
       // Update customer ledger & stats
       if (customer) {
         await db.customers.update(customer.id, {
-          outstandingBalance: roundMoney(customer.outstandingBalance + dueAmount),
-          totalPurchases: roundMoney(customer.totalPurchases + grandTotal),
+          outstandingBalance: roundBdt(customer.outstandingBalance + totals.dueAmount),
+          totalPurchases: roundBdt(customer.totalPurchases + totals.grandTotal),
           totalOrders: customer.totalOrders + 1,
           updatedAt: now,
         })
@@ -795,7 +855,7 @@ export async function completePosCheckout(
             referenceId: saleId,
             referenceNo: invoiceNumber,
             direction: 'in',
-            amount: roundMoney(sp.amount),
+            amount: roundBdt(sp.amount),
             method: sp.method,
             transactionRef: sp.transactionRef,
             notes: `Split payment for ${invoiceNumber}`,
@@ -804,7 +864,7 @@ export async function completePosCheckout(
           })
           idx++
         }
-      } else if (effectivePaid > 0) {
+      } else if (totals.effectivePaid > 0) {
         await db.payments.add({
           id: uid('pay'),
           paymentNumber: `PAY-${year}-${String(existingPayCount + 1).padStart(4, '0')}`,
@@ -814,7 +874,7 @@ export async function completePosCheckout(
           referenceId: saleId,
           referenceNo: invoiceNumber,
           direction: 'in',
-          amount: effectivePaid,
+          amount: totals.effectivePaid,
           method: payload.paymentMethod,
           transactionRef: payload.transactionRef,
           notes: `POS Payment for ${invoiceNumber}`,
@@ -822,6 +882,9 @@ export async function completePosCheckout(
           createdAt: now,
         })
       }
+
+      finalizedSale = sale
+      finalizedItems = saleItems
     }
   )
 
@@ -834,11 +897,11 @@ export async function completePosCheckout(
   await logActivity(
     'POS',
     'Completed Sale',
-    `Invoice ${invoiceNumber} for ${sale.customerName} — Total ৳ ${sale.grandTotal.toFixed(2)} (${sale.paymentMethod})`
+    `Invoice ${finalizedSale.invoiceNumber} for ${finalizedSale.customerName} — Total ৳ ${finalizedSale.grandTotal.toFixed(2)} (${finalizedSale.paymentMethod})`
   )
   await refreshSystemNotifications()
 
-  return { sale, items: saleItems }
+  return { sale: finalizedSale, items: finalizedItems }
 }
 
 export async function processSaleReturn(params: {
@@ -849,6 +912,8 @@ export async function processSaleReturn(params: {
 }): Promise<ReturnRecord> {
   const sale = await repositories.sales.getById(params.saleId)
   if (!sale) throw new Error('Sale invoice not found.')
+  if (sale.status === 'cancelled') throw new Error('Cannot process a return for a cancelled invoice.')
+
   const saleItems = await db.saleItems.where('saleId').equals(params.saleId).toArray()
   const actor = await getActiveActor()
   const now = new Date().toISOString()
@@ -856,9 +921,17 @@ export async function processSaleReturn(params: {
   const validLines = params.items.filter((i) => i.quantity > 0)
   if (!validLines.length) throw new Error('Select at least one item quantity to return.')
 
+  let totalRefundSubtotal = 0
+  let totalRefundVat = 0
+  let totalDiscountProrated = 0
   let totalRefund = 0
   const returnItems: ReturnRecord['items'] = []
   const affectedProductIds = new Set<string>()
+  const plannedLines: {
+    saleItem: SaleItem
+    quantity: number
+    restockPlan: ReturnType<typeof computeMultiBatchRestockPlan>
+  }[] = []
 
   for (const req of validLines) {
     const si = saleItems.find((x) => x.id === req.saleItemId)
@@ -867,18 +940,38 @@ export async function processSaleReturn(params: {
     if (req.quantity > returnable) {
       throw new Error(`Cannot return more than ${returnable} units of ${si.productName}.`)
     }
-    const lineRefund = roundMoney(req.quantity * si.unitPrice * (1 + si.vatRate / 100))
-    totalRefund = roundMoney(totalRefund + lineRefund)
+
+    const breakdown = calculateReturnLineBreakdown(sale, si, req.quantity)
+    const restockPlan = computeMultiBatchRestockPlan(si.batchAllocations, req.quantity)
+
+    totalRefundSubtotal = roundBdt(totalRefundSubtotal + breakdown.netSubtotalRefund)
+    totalRefundVat = roundBdt(totalRefundVat + breakdown.vatRefund)
+    totalDiscountProrated = roundBdt(totalDiscountProrated + breakdown.totalDiscountProrated)
+    totalRefund = roundBdt(totalRefund + breakdown.totalRefund)
+
     returnItems.push({
       productId: si.productId,
       productName: si.productName,
       sku: si.sku,
-      batchNumber: si.batchAllocations[0]?.batchNumber,
+      batchNumber: restockPlan.restocks.map((r) => r.batchNumber).join(', ') || si.batchAllocations[0]?.batchNumber,
       quantity: req.quantity,
       unitAmount: si.unitPrice,
-      lineTotal: lineRefund,
+      lineTotal: breakdown.totalRefund,
+      subtotalAmount: breakdown.netSubtotalRefund,
+      vatAmount: breakdown.vatRefund,
+      discountProrated: breakdown.totalDiscountProrated,
+      restockedBatches: restockPlan.restocks.map((r) => ({
+        batchId: r.batchId,
+        batchNumber: r.batchNumber,
+        quantity: r.quantity,
+      })),
     })
+    plannedLines.push({ saleItem: si, quantity: req.quantity, restockPlan })
     affectedProductIds.add(si.productId)
+  }
+
+  if (!plannedLines.length) {
+    throw new Error('No matching sale line items found to return.')
   }
 
   const existingRetCount = await repositories.returns.count()
@@ -891,6 +984,9 @@ export async function processSaleReturn(params: {
     partyId: sale.customerId,
     partyName: sale.customerName,
     items: returnItems,
+    subtotalAmount: totalRefundSubtotal,
+    vatAmount: totalRefundVat,
+    discountProrated: totalDiscountProrated,
     totalAmount: totalRefund,
     refundMethod: params.refundMethod,
     reason: params.reason || 'Customer sales return',
@@ -904,44 +1000,49 @@ export async function processSaleReturn(params: {
     async () => {
       await db.returns.add(returnRecord)
 
-      for (const req of validLines) {
-        const si = saleItems.find((x) => x.id === req.saleItemId)
-        if (!si) continue
+      for (const { saleItem: si, quantity, restockPlan } of plannedLines) {
         await db.saleItems.update(si.id, {
-          returnedQuantity: si.returnedQuantity + req.quantity,
+          returnedQuantity: si.returnedQuantity + quantity,
+          batchAllocations: restockPlan.updatedAllocations,
         })
 
         const prod = await db.products.get(si.productId)
         if (prod && !prod.isService) {
-          const targetBatchId = si.batchAllocations[0]?.batchId
-          const batch = targetBatchId ? await db.batches.get(targetBatchId) : undefined
-          if (batch) {
-            await db.batches.update(batch.id, {
-              quantity: batch.quantity + req.quantity,
-              status: isExpiredDate(batch.expiryDate) ? 'expired' : 'active',
-              updatedAt: now,
+          let runningStock = prod.stock
+          for (const restock of restockPlan.restocks) {
+            if (restock.batchId === 'service' || restock.quantity <= 0) continue
+            const batch = await db.batches.get(restock.batchId)
+            const unitCost = batch?.purchasePrice ?? restock.purchasePrice ?? si.purchasePrice
+            if (batch) {
+              await db.batches.update(batch.id, {
+                quantity: batch.quantity + restock.quantity,
+                status: isExpiredDate(batch.expiryDate) ? 'expired' : 'active',
+                updatedAt: now,
+              })
+            }
+            const nextRunningStock = runningStock + restock.quantity
+            await db.stockMovements.add({
+              id: uid('mov'),
+              productId: prod.id,
+              productName: prod.name,
+              sku: prod.sku,
+              batchId: batch?.id ?? restock.batchId,
+              batchNumber: batch?.batchNumber ?? restock.batchNumber,
+              type: 'sale_return',
+              quantityChange: restock.quantity,
+              previousStock: runningStock,
+              newStock: nextRunningStock,
+              unitCost,
+              totalValue: roundBdt(restock.quantity * unitCost),
+              referenceType: 'return',
+              referenceId: returnRecord.id,
+              referenceNo: returnRecord.returnNumber,
+              reason: `Sales Return (${sale.invoiceNumber}): ${params.reason}`,
+              performedBy: actor.name,
+              createdAt: now,
             })
+            runningStock = nextRunningStock
           }
-          await db.stockMovements.add({
-            id: uid('mov'),
-            productId: prod.id,
-            productName: prod.name,
-            sku: prod.sku,
-            batchId: batch?.id,
-            batchNumber: batch?.batchNumber,
-            type: 'sale_return',
-            quantityChange: req.quantity,
-            previousStock: prod.stock,
-            newStock: prod.stock + req.quantity,
-            unitCost: prod.purchasePrice,
-            totalValue: roundMoney(req.quantity * prod.purchasePrice),
-            referenceType: 'return',
-            referenceId: returnRecord.id,
-            referenceNo: returnRecord.returnNumber,
-            reason: `Sales Return (${sale.invoiceNumber}): ${params.reason}`,
-            performedBy: actor.name,
-            createdAt: now,
-          })
         }
       }
 
@@ -950,13 +1051,17 @@ export async function processSaleReturn(params: {
       await db.sales.update(sale.id, {
         status: allReturned ? 'returned' : 'partial_return',
         paymentStatus: allReturned ? 'refunded' : sale.paymentStatus,
+        returnedSubtotal: roundBdt((sale.returnedSubtotal ?? 0) + totalRefundSubtotal),
+        returnedVatAmount: roundBdt((sale.returnedVatAmount ?? 0) + totalRefundVat),
+        returnedTotal: roundBdt((sale.returnedTotal ?? 0) + totalRefund),
       })
 
       const cust = await db.customers.get(sale.customerId)
-      if (cust && cust.outstandingBalance > 0) {
-        const creditApplied = Math.min(cust.outstandingBalance, totalRefund)
+      if (cust) {
+        const creditApplied = cust.outstandingBalance > 0 ? Math.min(cust.outstandingBalance, totalRefund) : 0
         await db.customers.update(cust.id, {
-          outstandingBalance: roundMoney(cust.outstandingBalance - creditApplied),
+          outstandingBalance: roundBdt(Math.max(0, cust.outstandingBalance - creditApplied)),
+          totalPurchases: roundBdt(Math.max(0, cust.totalPurchases - totalRefund)),
           updatedAt: now,
         })
       }
@@ -984,7 +1089,11 @@ export async function processSaleReturn(params: {
     await syncProductFromBatches(pid)
   }
 
-  await logActivity('Sales', 'Processed Sales Return', `${returnRecord.returnNumber} for ${sale.invoiceNumber} — ৳ ${totalRefund.toFixed(2)}`)
+  await logActivity(
+    'Sales',
+    'Processed Sales Return',
+    `${returnRecord.returnNumber} for ${sale.invoiceNumber} — ৳ ${totalRefund.toFixed(2)} (Net ৳ ${totalRefundSubtotal.toFixed(2)} + VAT ৳ ${totalRefundVat.toFixed(2)})`
+  )
   await refreshSystemNotifications()
   return returnRecord
 }
@@ -1180,10 +1289,14 @@ export async function receivePurchaseStock(purchaseId: string): Promise<void> {
         const product = await db.products.get(item.productId)
         if (!product || product.isService) continue
 
-        // Match existing batch with same product + batchNumber + expiryDate or create new batch
+        // Match existing batch ONLY when product + batchNumber + expiryDate AND unitCost all match;
+        // never overwrite historical batch purchasePrice with a newer cost.
         const existingBatches = await db.batches.where('productId').equals(product.id).toArray()
         const matchingBatch = existingBatches.find(
-          (b) => b.batchNumber === item.batchNumber && b.expiryDate === item.expiryDate
+          (b) =>
+            b.batchNumber === item.batchNumber &&
+            b.expiryDate === item.expiryDate &&
+            Math.abs(b.purchasePrice - item.unitCost) < 0.005
         )
 
         let batchId: string
@@ -1192,7 +1305,6 @@ export async function receivePurchaseStock(purchaseId: string): Promise<void> {
           await db.batches.update(matchingBatch.id, {
             quantity: matchingBatch.quantity + item.quantity,
             initialQuantity: matchingBatch.initialQuantity + item.quantity,
-            purchasePrice: item.unitCost,
             sellingPrice: item.sellingPrice,
             status: isExpiredDate(item.expiryDate) ? 'expired' : 'active',
             updatedAt: now,
@@ -1220,6 +1332,7 @@ export async function receivePurchaseStock(purchaseId: string): Promise<void> {
           })
         }
 
+        // Update catalog default selling/purchase price for future defaults without altering existing batches
         await db.products.update(product.id, {
           purchasePrice: item.unitCost,
           sellingPrice: item.sellingPrice,
