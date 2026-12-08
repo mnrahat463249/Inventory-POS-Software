@@ -7,9 +7,13 @@ import {
   calculateWeightedBatchUnitCost,
   computeMultiBatchRestockPlan,
   findMatchingBatch,
+  formatNextGrnNumber,
+  getPurchaseItemProgress,
   isProductDeleted,
   roundBdt,
+  validateGrnReceiveLines,
   validateProductUniqueness,
+  type GrnLineInput,
 } from '@/utils/calculations'
 import { roundMoney } from '@/utils/currency'
 import { isExpiredDate, isExpiringSoonDate } from '@/utils/date'
@@ -26,14 +30,19 @@ import type {
   DraftSale,
   Expense,
   ExpenseCategory,
+  GoodsReceivedNote,
+  GrnLineItem,
   NotificationItem,
   Patient,
   Payment,
   PaymentMethod,
   Prescription,
   Product,
+  ProductClassification,
   Purchase,
   PurchaseItem,
+  RequiredItem,
+  RequiredItemWorkflowStatus,
   ReturnRecord,
   Sale,
   SaleItem,
@@ -1379,6 +1388,8 @@ export interface CreatePurchasePayload {
   paidAmount: number
   paymentMethod: Exclude<PaymentMethod, 'split'>
   receiveImmediately: boolean
+  initialStatus?: 'draft' | 'ordered' | 'pending'
+  sourceRequiredItemIds?: string[]
   notes?: string
 }
 
@@ -1405,8 +1416,8 @@ export async function createPurchase(payload: CreatePurchasePayload): Promise<Pu
     const product = await repositories.products.getById(item.productId)
     if (!product) throw new Error('Product in purchase order not found.')
     if (item.quantity <= 0) throw new Error(`Quantity must be positive for ${product.name}.`)
-    const lineTotal = roundMoney(item.quantity * item.unitCost)
-    subtotal = roundMoney(subtotal + lineTotal)
+    const lineTotal = roundBdt(item.quantity * item.unitCost)
+    subtotal = roundBdt(subtotal + lineTotal)
     purchaseItems.push({
       id: uid('pi'),
       purchaseId,
@@ -1417,8 +1428,10 @@ export async function createPurchase(payload: CreatePurchasePayload): Promise<Pu
       manufacturingDate: item.manufacturingDate,
       expiryDate: item.expiryDate,
       quantity: item.quantity,
-      unitCost: item.unitCost,
-      sellingPrice: item.sellingPrice,
+      receivedQuantity: 0,
+      damagedQuantity: 0,
+      unitCost: roundBdt(item.unitCost),
+      sellingPrice: roundBdt(item.sellingPrice),
       discountAmount: 0,
       vatAmount: 0,
       lineTotal,
@@ -1426,12 +1439,15 @@ export async function createPurchase(payload: CreatePurchasePayload): Promise<Pu
     })
   }
 
-  const grandTotal = roundMoney(
+  const grandTotal = roundBdt(
     Math.max(0, subtotal - payload.discountAmount + payload.vatAmount + payload.shippingCost)
   )
-  const paidAmount = roundMoney(Math.min(grandTotal, Math.max(0, payload.paidAmount)))
-  const dueAmount = roundMoney(Math.max(0, grandTotal - paidAmount))
+  const paidAmount = roundBdt(Math.min(grandTotal, Math.max(0, payload.paidAmount)))
+  const dueAmount = roundBdt(Math.max(0, grandTotal - paidAmount))
   const paymentStatus = dueAmount <= 0 ? 'paid' : paidAmount > 0 ? 'partial' : 'due'
+  const initialStatus = payload.receiveImmediately
+    ? 'ordered'
+    : (payload.initialStatus ?? 'ordered')
 
   const purchase: Purchase = {
     id: purchaseId,
@@ -1442,16 +1458,18 @@ export async function createPurchase(payload: CreatePurchasePayload): Promise<Pu
     purchaseDate: payload.purchaseDate,
     itemsCount: purchaseItems.reduce((sum, i) => sum + i.quantity, 0),
     subtotal,
-    discountAmount: roundMoney(payload.discountAmount),
-    vatAmount: roundMoney(payload.vatAmount),
-    shippingCost: roundMoney(payload.shippingCost),
+    discountAmount: roundBdt(payload.discountAmount),
+    vatAmount: roundBdt(payload.vatAmount),
+    shippingCost: roundBdt(payload.shippingCost),
     grandTotal,
     paidAmount,
     dueAmount,
     paymentMethod: payload.paymentMethod,
     paymentStatus,
     stockReceived: false,
-    status: 'pending',
+    grnCount: 0,
+    sourceRequiredItemIds: payload.sourceRequiredItemIds,
+    status: initialStatus,
     notes: payload.notes?.trim() || undefined,
     createdBy: actor.name,
     createdAt: now,
@@ -1464,8 +1482,8 @@ export async function createPurchase(payload: CreatePurchasePayload): Promise<Pu
       await db.purchases.add(purchase)
       await db.purchaseItems.bulkAdd(purchaseItems)
       await db.suppliers.update(supplier.id, {
-        outstandingDue: roundMoney(supplier.outstandingDue + dueAmount),
-        totalSupplied: roundMoney(supplier.totalSupplied + grandTotal),
+        outstandingDue: roundBdt(supplier.outstandingDue + dueAmount),
+        totalSupplied: roundBdt(supplier.totalSupplied + grandTotal),
         totalOrders: supplier.totalOrders + 1,
         updatedAt: now,
       })
@@ -1496,126 +1514,521 @@ export async function createPurchase(payload: CreatePurchasePayload): Promise<Pu
 
   await logActivity(
     'Purchases',
-    'Created Purchase',
-    `${purchaseNumber} from ${supplier.name} — Total ৳ ${grandTotal.toFixed(2)}`
+    initialStatus === 'draft' ? 'Created Draft Purchase Order' : 'Created Purchase Order',
+    `${purchaseNumber} (${initialStatus}) from ${supplier.name} — Total ৳ ${grandTotal.toFixed(2)}`
   )
   return (await repositories.purchases.getById(purchaseId)) ?? purchase
 }
 
-export async function receivePurchaseStock(purchaseId: string): Promise<void> {
+export async function confirmDraftPurchaseOrder(purchaseId: string): Promise<Purchase> {
   const purchase = await repositories.purchases.getById(purchaseId)
-  if (!purchase) throw new Error('Purchase record not found.')
-  if (purchase.stockReceived) {
-    throw new Error(`Stock for purchase ${purchase.purchaseNumber} has already been received. Duplicate receiving is blocked.`)
+  if (!purchase) throw new Error('Purchase order not found.')
+  if (purchase.status !== 'draft') {
+    throw new Error(`Purchase order ${purchase.purchaseNumber} is not in draft status.`)
   }
+  await db.purchases.update(purchaseId, { status: 'ordered' })
+  await logActivity(
+    'Purchases',
+    'Confirmed Purchase Order',
+    `Promoted ${purchase.purchaseNumber} from draft to ordered`
+  )
+  return (await repositories.purchases.getById(purchaseId)) ?? { ...purchase, status: 'ordered' }
+}
 
-  const items = await db.purchaseItems.where('purchaseId').equals(purchaseId).toArray()
+/**
+ * Records a Goods Received Note (GRN) supporting full or partial receiving against a Purchase Order.
+ * - Generates a unique monotonic GRN number (GRN-YYYY-XXXX)
+ * - Blocks duplicate GRN submission via idempotencyKey and over-receipt checks
+ * - Preserves historical batch TP costs via findMatchingBatch
+ * - Quarantines damaged-on-arrival units in a 'damaged' batch so they NEVER enter sellable stock
+ */
+export async function createGoodsReceivedNote(params: {
+  purchaseId: string
+  receivedDate?: string
+  supplierInvoiceNo?: string
+  lines: GrnLineInput[]
+  notes?: string
+  idempotencyKey?: string
+}): Promise<GoodsReceivedNote> {
+  const purchase = await repositories.purchases.getById(params.purchaseId)
+  if (!purchase) throw new Error('Purchase record not found.')
+
+  const purchaseItems = await db.purchaseItems.where('purchaseId').equals(params.purchaseId).toArray()
+  const validated = validateGrnReceiveLines({
+    purchase,
+    purchaseItems,
+    lines: params.lines,
+  })
+
   const actor = await getActiveActor()
   const now = new Date().toISOString()
+  const receivedDate = params.receivedDate || now.slice(0, 10)
+  const year = new Date().getFullYear()
+  const affectedProductIds = new Set<string>()
+  let createdGrn!: GoodsReceivedNote
 
   await db.transaction(
     'rw',
-    [db.purchases, db.batches, db.products, db.stockMovements],
+    [
+      db.purchases,
+      db.purchaseItems,
+      db.goodsReceivedNotes,
+      db.batches,
+      db.products,
+      db.stockMovements,
+      db.settings,
+    ],
     async () => {
-      // Double-check inside atomic transaction to prevent race duplicates
-      const freshPurchase = await db.purchases.get(purchaseId)
-      if (!freshPurchase || freshPurchase.stockReceived) {
-        throw new Error('Duplicate stock receiving prevented.')
+      // Atomic duplicate GRN guard
+      if (params.idempotencyKey) {
+        const allExistingGrns = await db.goodsReceivedNotes
+          .where('purchaseId')
+          .equals(params.purchaseId)
+          .toArray()
+        const dup = allExistingGrns.find((g) => g.idempotencyKey === params.idempotencyKey)
+        if (dup) {
+          throw new Error(`Duplicate GRN submission blocked (${dup.grnNumber} already recorded).`)
+        }
       }
 
-      for (const item of items) {
-        const product = await db.products.get(item.productId)
+      const freshPurchase = await db.purchases.get(params.purchaseId)
+      if (!freshPurchase) throw new Error('Purchase record not found.')
+      const freshItems = await db.purchaseItems.where('purchaseId').equals(params.purchaseId).toArray()
+
+      // Re-validate inside atomic transaction to eliminate race-condition over-receipt
+      const freshValidated = validateGrnReceiveLines({
+        purchase: freshPurchase,
+        purchaseItems: freshItems,
+        lines: params.lines,
+      })
+
+      const [currentSettings, allGrns] = await Promise.all([
+        db.settings.get('app_settings'),
+        db.goodsReceivedNotes.toArray(),
+      ])
+      const { grnNumber, nextSeq } = formatNextGrnNumber(
+        year,
+        currentSettings?.sequences?.lastGrnSeq ?? 0,
+        allGrns.map((g) => g.grnNumber)
+      )
+      if (currentSettings) {
+        await db.settings.update('app_settings', {
+          sequences: {
+            ...currentSettings.sequences,
+            lastGrnSeq: nextSeq,
+          },
+          updatedAt: now,
+        })
+      }
+
+      const grnId = uid('grn')
+      const grnLines: GrnLineItem[] = []
+
+      for (const line of freshValidated.validatedLines) {
+        const pi = line.purchaseItem
+        const product = await db.products.get(pi.productId)
         if (!product || product.isService) continue
 
-        // Match existing batch ONLY when product + batchNumber + expiryDate AND unitCost all match;
-        // never overwrite historical batch purchasePrice with a newer cost.
-        const existingBatches = await db.batches.where('productId').equals(product.id).toArray()
-        const matchingBatch = findMatchingBatch(existingBatches, {
-          batchNumber: item.batchNumber,
-          expiryDate: item.expiryDate,
-          unitCost: item.unitCost,
-        })
+        let acceptedBatchId: string | undefined
+        let damagedBatchId: string | undefined
+        let runningStock = product.stock
 
-        let batchId: string
-        if (matchingBatch) {
-          batchId = matchingBatch.id
-          await db.batches.update(matchingBatch.id, {
-            quantity: matchingBatch.quantity + item.quantity,
-            initialQuantity: matchingBatch.initialQuantity + item.quantity,
-            sellingPrice: item.sellingPrice,
-            status: isExpiredDate(item.expiryDate) ? 'expired' : 'active',
-            updatedAt: now,
+        // 1. Accepted (sellable) quantity -> active FEFO batch preserving historical TP cost
+        if (line.acceptedQuantity > 0) {
+          const existingBatches = await db.batches.where('productId').equals(product.id).toArray()
+          const matchingBatch = findMatchingBatch(existingBatches, {
+            batchNumber: line.batchNumber,
+            expiryDate: line.expiryDate,
+            unitCost: line.unitCost,
           })
-        } else {
-          batchId = uid('batch')
+
+          if (matchingBatch) {
+            acceptedBatchId = matchingBatch.id
+            await db.batches.update(matchingBatch.id, {
+              quantity: matchingBatch.quantity + line.acceptedQuantity,
+              initialQuantity: matchingBatch.initialQuantity + line.acceptedQuantity,
+              sellingPrice: line.sellingPrice,
+              status: isExpiredDate(line.expiryDate) ? 'expired' : 'active',
+              updatedAt: now,
+            })
+          } else {
+            acceptedBatchId = uid('batch')
+            await db.batches.add({
+              id: acceptedBatchId,
+              productId: product.id,
+              productName: product.name,
+              sku: product.sku,
+              manufacturer: product.manufacturer,
+              batchNumber: line.batchNumber,
+              shelfLocation: product.shelfLocation,
+              manufacturingDate: line.manufacturingDate,
+              expiryDate: line.expiryDate,
+              quantity: line.acceptedQuantity,
+              initialQuantity: line.acceptedQuantity,
+              purchasePrice: line.unitCost,
+              sellingPrice: line.sellingPrice,
+              mrp: product.mrp,
+              supplierId: freshPurchase.supplierId,
+              supplierName: freshPurchase.supplierName,
+              purchaseId: freshPurchase.id,
+              purchaseNumber: freshPurchase.purchaseNumber,
+              status: isExpiredDate(line.expiryDate) ? 'expired' : 'active',
+              createdAt: now,
+              updatedAt: now,
+            })
+          }
+
+          const nextRunning = runningStock + line.acceptedQuantity
+          await db.stockMovements.add({
+            id: uid('mov'),
+            productId: product.id,
+            productName: product.name,
+            sku: product.sku,
+            batchId: acceptedBatchId,
+            batchNumber: line.batchNumber,
+            type: 'purchase',
+            quantityChange: line.acceptedQuantity,
+            previousStock: runningStock,
+            newStock: nextRunning,
+            unitCost: line.unitCost,
+            totalValue: line.acceptedCostTotal,
+            referenceType: 'purchase',
+            referenceId: grnId,
+            referenceNo: grnNumber,
+            reason: `GRN ${grnNumber} (${freshPurchase.purchaseNumber}) from ${freshPurchase.supplierName}`,
+            performedBy: actor.name,
+            createdAt: now,
+          })
+          runningStock = nextRunning
+        }
+
+        // 2. Damaged-on-arrival quantity -> quarantined 'damaged' batch (NEVER enters sellable stock!)
+        if (line.damagedQuantity > 0) {
+          damagedBatchId = uid('batch')
           await db.batches.add({
-            id: batchId,
+            id: damagedBatchId,
             productId: product.id,
             productName: product.name,
             sku: product.sku,
             manufacturer: product.manufacturer,
-            batchNumber: item.batchNumber,
-            shelfLocation: product.shelfLocation,
-            manufacturingDate: item.manufacturingDate,
-            expiryDate: item.expiryDate,
-            quantity: item.quantity,
-            initialQuantity: item.quantity,
-            purchasePrice: item.unitCost,
-            sellingPrice: item.sellingPrice,
+            batchNumber: `${line.batchNumber}-DMG`,
+            shelfLocation: 'QUARANTINE',
+            manufacturingDate: line.manufacturingDate,
+            expiryDate: line.expiryDate,
+            quantity: line.damagedQuantity,
+            initialQuantity: line.damagedQuantity,
+            purchasePrice: line.unitCost,
+            sellingPrice: line.sellingPrice,
             mrp: product.mrp,
-            supplierId: purchase.supplierId,
-            supplierName: purchase.supplierName,
-            purchaseId: purchase.id,
-            purchaseNumber: purchase.purchaseNumber,
-            status: isExpiredDate(item.expiryDate) ? 'expired' : 'active',
+            supplierId: freshPurchase.supplierId,
+            supplierName: freshPurchase.supplierName,
+            purchaseId: freshPurchase.id,
+            purchaseNumber: freshPurchase.purchaseNumber,
+            status: 'damaged',
             createdAt: now,
+            updatedAt: now,
+          })
+
+          await db.stockMovements.add({
+            id: uid('mov'),
+            productId: product.id,
+            productName: product.name,
+            sku: product.sku,
+            batchId: damagedBatchId,
+            batchNumber: `${line.batchNumber}-DMG`,
+            type: 'damaged',
+            quantityChange: 0, // Sellable stock unchanged; quarantined on arrival
+            previousStock: runningStock,
+            newStock: runningStock,
+            unitCost: line.unitCost,
+            totalValue: line.damagedCostTotal,
+            referenceType: 'purchase',
+            referenceId: grnId,
+            referenceNo: grnNumber,
+            reason: `Damaged on arrival (${line.damagedQuantity} u) — GRN ${grnNumber} (${freshPurchase.purchaseNumber})`,
+            performedBy: actor.name,
+            createdAt: now,
+          })
+        }
+
+        const prevProgress = getPurchaseItemProgress(freshPurchase, pi)
+        await db.purchaseItems.update(pi.id, {
+          receivedQuantity: prevProgress.received + line.acceptedQuantity,
+          damagedQuantity: prevProgress.damaged + line.damagedQuantity,
+        })
+
+        // Update catalog default prices only when sellable stock was accepted
+        if (line.acceptedQuantity > 0) {
+          await db.products.update(product.id, {
+            purchasePrice: line.unitCost,
+            sellingPrice: line.sellingPrice,
             updatedAt: now,
           })
         }
 
-        // Update catalog default selling/purchase price for future defaults without altering existing batches
-        await db.products.update(product.id, {
-          purchasePrice: item.unitCost,
-          sellingPrice: item.sellingPrice,
-          updatedAt: now,
-        })
-
-        await db.stockMovements.add({
-          id: uid('mov'),
-          productId: product.id,
-          productName: product.name,
-          sku: product.sku,
-          batchId,
-          batchNumber: item.batchNumber,
-          type: 'purchase',
-          quantityChange: item.quantity,
-          previousStock: product.stock,
-          newStock: product.stock + item.quantity,
-          unitCost: item.unitCost,
-          totalValue: roundMoney(item.quantity * item.unitCost),
-          referenceType: 'purchase',
-          referenceId: purchase.id,
-          referenceNo: purchase.purchaseNumber,
-          reason: `Stock received from ${purchase.supplierName}`,
-          performedBy: actor.name,
-          createdAt: now,
+        affectedProductIds.add(product.id)
+        grnLines.push({
+          purchaseItemId: pi.id,
+          productId: pi.productId,
+          productName: pi.productName,
+          sku: pi.sku,
+          batchNumber: line.batchNumber,
+          manufacturingDate: line.manufacturingDate,
+          expiryDate: line.expiryDate,
+          orderedQuantity: line.orderedQuantity,
+          previouslyReceivedQuantity: line.previouslyReceivedQuantity,
+          acceptedQuantity: line.acceptedQuantity,
+          damagedQuantity: line.damagedQuantity,
+          varianceQuantity: line.varianceQuantity,
+          unitCost: line.unitCost,
+          sellingPrice: line.sellingPrice,
+          acceptedBatchId,
+          damagedBatchId,
+          acceptedCostTotal: line.acceptedCostTotal,
+          damagedCostTotal: line.damagedCostTotal,
+          notes: line.notes,
         })
       }
 
-      await db.purchases.update(purchaseId, {
-        stockReceived: true,
+      createdGrn = {
+        id: grnId,
+        grnNumber,
+        purchaseId: freshPurchase.id,
+        purchaseNumber: freshPurchase.purchaseNumber,
+        supplierId: freshPurchase.supplierId,
+        supplierName: freshPurchase.supplierName,
+        supplierInvoiceNo: params.supplierInvoiceNo?.trim() || freshPurchase.supplierInvoiceNo,
+        receivedDate,
+        items: grnLines,
+        totalAcceptedUnits: freshValidated.totalAcceptedUnits,
+        totalDamagedUnits: freshValidated.totalDamagedUnits,
+        totalAcceptedCost: freshValidated.totalAcceptedCost,
+        totalDamagedCost: freshValidated.totalDamagedCost,
+        notes: params.notes?.trim() || undefined,
+        idempotencyKey: params.idempotencyKey,
+        receivedBy: actor.name,
+        createdAt: now,
+      }
+      await db.goodsReceivedNotes.add(createdGrn)
+
+      const updatedItems = await db.purchaseItems.where('purchaseId').equals(params.purchaseId).toArray()
+      const allAccounted = updatedItems.every((i) => {
+        const received = i.receivedQuantity ?? 0
+        const damaged = i.damagedQuantity ?? 0
+        return received + damaged >= i.quantity
+      })
+
+      await db.purchases.update(params.purchaseId, {
+        stockReceived: allAccounted,
         receivedAt: now,
-        status: 'received',
+        grnCount: (freshPurchase.grnCount ?? 0) + 1,
+        status: allAccounted ? 'received' : 'partial_received',
       })
     }
   )
 
-  for (const item of items) {
-    await syncProductFromBatches(item.productId)
+  for (const productId of affectedProductIds) {
+    await syncProductFromBatches(productId)
   }
 
-  await logActivity('Purchases', 'Received Stock', `Inventory updated for ${purchase.purchaseNumber}`)
+  await logActivity(
+    'Purchases',
+    'Recorded GRN',
+    `${createdGrn.grnNumber} for ${purchase.purchaseNumber} — Accepted: ${createdGrn.totalAcceptedUnits}, Damaged: ${createdGrn.totalDamagedUnits}`
+  )
   await refreshSystemNotifications()
+  return createdGrn
+}
+
+export async function receivePurchaseStock(purchaseId: string): Promise<GoodsReceivedNote> {
+  const purchase = await repositories.purchases.getById(purchaseId)
+  if (!purchase) throw new Error('Purchase record not found.')
+  if (purchase.stockReceived) {
+    throw new Error(
+      `Stock for purchase ${purchase.purchaseNumber} has already been fully received. Duplicate receiving is blocked.`
+    )
+  }
+  const items = await db.purchaseItems.where('purchaseId').equals(purchaseId).toArray()
+  const lines: GrnLineInput[] = items
+    .map((item) => {
+      const progress = getPurchaseItemProgress(purchase, item)
+      return {
+        purchaseItemId: item.id,
+        acceptedQuantity: progress.outstanding,
+        damagedQuantity: 0,
+        batchNumber: item.batchNumber,
+        manufacturingDate: item.manufacturingDate,
+        expiryDate: item.expiryDate,
+        unitCost: item.unitCost,
+        sellingPrice: item.sellingPrice,
+      }
+    })
+    .filter((l) => l.acceptedQuantity > 0)
+
+  return createGoodsReceivedNote({
+    purchaseId,
+    lines,
+    notes: `Full receipt for ${purchase.purchaseNumber}`,
+  })
+}
+
+/* ============================================================================
+ * REQUIRED ITEMS / SHORT-SUPPLY REQUISITION SERVICES
+ * ========================================================================== */
+
+export async function saveRequiredItem(input: {
+  id?: string
+  productId?: string
+  productName: string
+  sku?: string
+  barcode?: string
+  manufacturer?: string
+  supplierId?: string
+  supplierName?: string
+  productType: ProductClassification
+  source: 'manual' | 'market_short'
+  requestedQuantity: number
+  unit?: string
+  estimatedUnitCost?: number
+  notes?: string
+}): Promise<RequiredItem> {
+  const cleanName = input.productName.trim()
+  if (!cleanName) throw new Error('Item name is required.')
+  const qty = Math.max(1, Math.floor(Number(input.requestedQuantity) || 1))
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+
+  // Prevent duplicate active manual entries for the same catalog product or identical non-catalog name
+  const existing = await db.requiredItems.toArray()
+  const dup = existing.find(
+    (r) =>
+      r.status !== 'resolved' &&
+      r.id !== input.id &&
+      ((input.productId && r.productId === input.productId) ||
+        (!input.productId && !r.productId && r.productName.trim().toLowerCase() === cleanName.toLowerCase()))
+  )
+
+  if (dup) {
+    const updated: RequiredItem = {
+      ...dup,
+      requestedQuantity: qty,
+      source: input.source,
+      manufacturer: input.manufacturer?.trim() || dup.manufacturer,
+      supplierId: input.supplierId || dup.supplierId,
+      supplierName: input.supplierName || dup.supplierName,
+      estimatedUnitCost:
+        input.estimatedUnitCost !== undefined ? roundBdt(Math.max(0, input.estimatedUnitCost)) : dup.estimatedUnitCost,
+      notes: input.notes?.trim() || dup.notes,
+      updatedAt: now,
+    }
+    await db.requiredItems.put(updated)
+    return updated
+  }
+
+  const record: RequiredItem = {
+    id: input.id || uid('req'),
+    productId: input.productId || undefined,
+    productName: cleanName,
+    sku: input.sku?.trim() || undefined,
+    barcode: input.barcode?.trim() || undefined,
+    manufacturer: input.manufacturer?.trim() || undefined,
+    supplierId: input.supplierId || undefined,
+    supplierName: input.supplierName || undefined,
+    productType: input.productType,
+    source: input.source,
+    requestedQuantity: qty,
+    unit: input.unit?.trim() || 'pcs',
+    estimatedUnitCost:
+      input.estimatedUnitCost !== undefined ? roundBdt(Math.max(0, input.estimatedUnitCost)) : undefined,
+    status: 'pending',
+    notes: input.notes?.trim() || undefined,
+    requestedBy: actor.name,
+    createdAt: now,
+    updatedAt: now,
+  }
+  await db.requiredItems.put(record)
+  await logActivity(
+    'Required Items',
+    record.source === 'market_short' ? 'Flagged Market Short' : 'Added Required Item',
+    `${record.productName} (Qty: ${record.requestedQuantity})`
+  )
+  return record
+}
+
+export async function updateRequiredItemStatus(
+  id: string,
+  status: RequiredItemWorkflowStatus
+): Promise<void> {
+  await db.requiredItems.update(id, { status, updatedAt: new Date().toISOString() })
+}
+
+export async function deleteRequiredItem(id: string): Promise<void> {
+  await db.requiredItems.delete(id)
+}
+
+export async function generatePurchaseOrderFromRequiredItems(params: {
+  supplierId: string
+  initialStatus?: 'draft' | 'ordered'
+  notes?: string
+  items: {
+    productId: string
+    manualRecordId?: string
+    quantity: number
+    unitCost?: number
+  }[]
+}): Promise<Purchase> {
+  const catalogLines = params.items.filter((i) => i.productId && i.quantity > 0)
+  if (!catalogLines.length) {
+    throw new Error('Select at least one catalog product with a positive quantity to generate a Purchase Order.')
+  }
+
+  const today = new Date().toISOString().slice(0, 10)
+  const nextYear = new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10)
+
+  const poItems: CreatePurchasePayload['items'] = []
+  const manualIds: string[] = []
+  for (const req of catalogLines) {
+    const prod = await repositories.products.getById(req.productId)
+    if (!prod) continue
+    if (req.manualRecordId) manualIds.push(req.manualRecordId)
+    poItems.push({
+      productId: prod.id,
+      batchNumber: `PO-${Date.now().toString().slice(-4)}-${poItems.length + 1}`,
+      manufacturingDate: today,
+      expiryDate: nextYear,
+      quantity: Math.floor(req.quantity),
+      unitCost: req.unitCost !== undefined && req.unitCost >= 0 ? req.unitCost : prod.purchasePrice,
+      sellingPrice: prod.sellingPrice,
+    })
+  }
+
+  const purchase = await createPurchase({
+    supplierId: params.supplierId,
+    supplierInvoiceNo: '',
+    purchaseDate: today,
+    items: poItems,
+    discountAmount: 0,
+    vatAmount: 0,
+    shippingCost: 0,
+    paidAmount: 0,
+    paymentMethod: 'bank_transfer',
+    receiveImmediately: false,
+    initialStatus: params.initialStatus ?? 'ordered',
+    sourceRequiredItemIds: manualIds,
+    notes: params.notes?.trim() || 'Generated from Required Items / Short-Supply workspace',
+  })
+
+  const now = new Date().toISOString()
+  for (const mid of manualIds) {
+    await db.requiredItems.update(mid, {
+      status: 'ordered',
+      linkedPurchaseId: purchase.id,
+      linkedPurchaseNumber: purchase.purchaseNumber,
+      updatedAt: now,
+    })
+  }
+
+  return purchase
 }
 
 export async function processPurchaseReturn(params: {

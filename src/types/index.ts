@@ -279,6 +279,8 @@ export interface PurchaseItem {
   manufacturingDate: string
   expiryDate: string
   quantity: number
+  receivedQuantity?: number
+  damagedQuantity?: number
   unitCost: number
   sellingPrice: number
   discountAmount: number
@@ -306,9 +308,79 @@ export interface Purchase {
   paymentStatus: PaymentStatus
   stockReceived: boolean
   receivedAt?: string
-  status: 'received' | 'pending' | 'returned' | 'partial_return'
+  grnCount?: number
+  sourceRequiredItemIds?: string[]
+  status: 'draft' | 'ordered' | 'pending' | 'partial_received' | 'received' | 'returned' | 'partial_return'
   notes?: string
   createdBy: string
+  createdAt: string
+}
+
+export type RequiredItemStatus = 'low_stock' | 'out_of_stock' | 'market_short' | 'manual'
+export type RequiredItemWorkflowStatus = 'pending' | 'ordered' | 'resolved'
+
+export interface RequiredItem {
+  id: string
+  productId?: string // undefined for non-catalog manually added items
+  productName: string
+  sku?: string
+  barcode?: string
+  manufacturer?: string
+  supplierId?: string
+  supplierName?: string
+  productType: ProductClassification
+  source: 'manual' | 'market_short'
+  requestedQuantity: number
+  unit?: string
+  estimatedUnitCost?: number
+  status: RequiredItemWorkflowStatus
+  linkedPurchaseId?: string
+  linkedPurchaseNumber?: string
+  notes?: string
+  requestedBy: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface GrnLineItem {
+  purchaseItemId: string
+  productId: string
+  productName: string
+  sku: string
+  batchNumber: string
+  manufacturingDate: string
+  expiryDate: string
+  orderedQuantity: number
+  previouslyReceivedQuantity: number
+  acceptedQuantity: number
+  damagedQuantity: number
+  varianceQuantity: number // orderedOutstanding - (accepted + damaged)
+  unitCost: number
+  sellingPrice: number
+  acceptedBatchId?: string
+  damagedBatchId?: string
+  acceptedCostTotal: number
+  damagedCostTotal: number
+  notes?: string
+}
+
+export interface GoodsReceivedNote {
+  id: string
+  grnNumber: string
+  purchaseId: string
+  purchaseNumber: string
+  supplierId: string
+  supplierName: string
+  supplierInvoiceNo?: string
+  receivedDate: string
+  items: GrnLineItem[]
+  totalAcceptedUnits: number
+  totalDamagedUnits: number
+  totalAcceptedCost: number
+  totalDamagedCost: number
+  notes?: string
+  idempotencyKey?: string
+  receivedBy: string
   createdAt: string
 }
 
@@ -559,6 +631,7 @@ export interface AppSettings {
   sequences?: {
     lastInvoiceSeq?: number
     lastPurchaseSeq?: number
+    lastGrnSeq?: number
     lastReturnSeq?: number
     lastPaymentSeq?: number
   }

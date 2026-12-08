@@ -2,7 +2,16 @@ import { formatCurrency } from './currency'
 import { formatDateTime, formatExpiryShort } from './date'
 import { renderBarcodeToSvgString } from './barcode'
 import { openPrintWindow } from './export'
-import type { AppSettings, Customer, Payment, Product, Sale, SaleItem } from '@/types'
+import type {
+  AppSettings,
+  Customer,
+  GoodsReceivedNote,
+  Payment,
+  Product,
+  Purchase,
+  Sale,
+  SaleItem,
+} from '@/types'
 
 function esc(val?: string | null): string {
   return String(val ?? '')
@@ -309,4 +318,115 @@ export function printCustomerStatement(
     </div>
   `
   openPrintWindow(`Statement — ${customer.name}`, html, '@page { size: A4; margin: 12mm; }')
+}
+
+export function printGrnVoucher(
+  grn: GoodsReceivedNote,
+  purchase?: Purchase,
+  settings?: AppSettings
+): void {
+  const storeName = settings?.store.storeName || 'Demo Pharmacy'
+  const rows = grn.items
+    .map(
+      (item, idx) => `
+      <tr>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;">${idx + 1}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;">
+          <strong>${esc(item.productName)}</strong><br/>
+          <span style="font-size:10px;color:#7B8494;">SKU: ${esc(item.sku)}</span>
+        </td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;font-family:monospace;">${esc(item.batchNumber)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;">${esc(item.expiryDate)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;">${item.orderedQuantity}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;color:#299D50;font-weight:700;">${item.acceptedQuantity}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;color:#D94B4B;">${item.damagedQuantity}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;">${item.varianceQuantity}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;">${formatCurrency(item.unitCost)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;font-weight:700;">${formatCurrency(item.acceptedCostTotal)}</td>
+      </tr>
+    `
+    )
+    .join('')
+
+  const html = `
+    <div style="max-width:820px;margin:0 auto;font-family:Inter,Arial,sans-serif;color:#202B3C;">
+      <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #328CC6;padding-bottom:12px;margin-bottom:16px;">
+        <div style="display:flex;align-items:center;gap:12px;">
+          ${getLogoHtml(settings)}
+          <div>
+            <div style="font-size:18px;font-weight:800;">${esc(storeName)}</div>
+            <div style="font-size:11px;color:#7B8494;">${esc(settings?.store.address || 'Dhaka, Bangladesh')}</div>
+          </div>
+        </div>
+        <div style="text-align:right;">
+          <div style="font-size:16px;font-weight:800;color:#328CC6;">GOODS RECEIVED NOTE (GRN)</div>
+          <div style="font-size:13px;font-weight:700;">${esc(grn.grnNumber)}</div>
+          <div style="font-size:11px;color:#7B8494;">Received: ${formatDateTime(grn.createdAt)}</div>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;background:#F8FAFC;border:1px solid #E5EAF0;border-radius:6px;padding:12px;margin-bottom:16px;font-size:12px;">
+        <div>
+          <div><strong>Supplier:</strong> ${esc(grn.supplierName)}</div>
+          <div><strong>Supplier Invoice:</strong> ${esc(grn.supplierInvoiceNo || purchase?.supplierInvoiceNo || '—')}</div>
+          <div><strong>Received Date:</strong> ${esc(grn.receivedDate)}</div>
+        </div>
+        <div style="text-align:right;">
+          <div><strong>Purchase Order #:</strong> ${esc(grn.purchaseNumber)}</div>
+          <div><strong>Received By:</strong> ${esc(grn.receivedBy)}</div>
+          <div><strong>PO Status:</strong> ${esc((purchase?.status || 'received').toUpperCase())}</div>
+        </div>
+      </div>
+
+      <table style="width:100%;border-collapse:collapse;font-size:11px;margin-bottom:16px;">
+        <thead>
+          <tr style="background:#F8FAFC;border-y:1px solid #E5EAF0;">
+            <th style="padding:7px;text-align:left;">#</th>
+            <th style="padding:7px;text-align:left;">Product</th>
+            <th style="padding:7px;text-align:left;">Batch</th>
+            <th style="padding:7px;text-align:left;">Expiry</th>
+            <th style="padding:7px;text-align:right;">Ordered</th>
+            <th style="padding:7px;text-align:right;">Accepted</th>
+            <th style="padding:7px;text-align:right;">Damaged</th>
+            <th style="padding:7px;text-align:right;">Remaining</th>
+            <th style="padding:7px;text-align:right;">TP Cost</th>
+            <th style="padding:7px;text-align:right;">Accepted Val</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;font-size:12px;">
+        <div style="flex:1;">
+          <strong>Receiving Notes:</strong>
+          <div style="color:#5A6577;margin-top:4px;">${esc(grn.notes || 'No discrepancies noted.')}</div>
+        </div>
+        <div style="width:260px;background:#F8FAFC;border:1px solid #E5EAF0;border-radius:6px;padding:10px;">
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
+            <span>Total Accepted Units:</span>
+            <strong style="color:#299D50;">${grn.totalAcceptedUnits}</strong>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
+            <span>Damaged on Arrival (Quarantined):</span>
+            <strong style="color:#D94B4B;">${grn.totalDamagedUnits}</strong>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
+            <span>Damaged Value (Excluded):</span>
+            <span>${formatCurrency(grn.totalDamagedCost)}</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;border-top:1px solid #E5EAF0;padding-top:6px;margin-top:6px;font-size:13px;">
+            <strong>Accepted Stock Value:</strong>
+            <strong style="color:#328CC6;">${formatCurrency(grn.totalAcceptedCost)}</strong>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;margin-top:42px;font-size:11px;color:#7B8494;">
+        <div style="border-top:1px solid #CBD5E1;padding-top:6px;width:180px;text-align:center;">Received &amp; Verified By</div>
+        <div style="border-top:1px solid #CBD5E1;padding-top:6px;width:180px;text-align:center;">Store / Pharmacist Approval</div>
+        <div style="border-top:1px solid #CBD5E1;padding-top:6px;width:180px;text-align:center;">Supplier Delivery Representative</div>
+      </div>
+    </div>
+  `
+  openPrintWindow(`GRN — ${grn.grnNumber}`, html, '@page { size: A4; margin: 12mm; }')
 }

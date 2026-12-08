@@ -158,6 +158,27 @@ export function useSettings() {
   return useLiveQuery(() => repositories.settings.getById('app_settings'), [])
 }
 
+export function useRequiredItems() {
+  return (
+    useLiveQuery(
+      () => db.requiredItems.orderBy('createdAt').reverse().toArray(),
+      []
+    ) ?? []
+  )
+}
+
+export function useGoodsReceivedNotes(purchaseId?: string) {
+  return (
+    useLiveQuery(
+      () =>
+        purchaseId
+          ? db.goodsReceivedNotes.where('purchaseId').equals(purchaseId).reverse().toArray()
+          : db.goodsReceivedNotes.orderBy('createdAt').reverse().toArray(),
+      [purchaseId]
+    ) ?? []
+  )
+}
+
 export function useActiveStaff() {
   const settings = useSettings()
   const staff = useStaff()

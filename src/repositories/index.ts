@@ -11,6 +11,7 @@ import type {
   DraftSale,
   Expense,
   ExpenseCategory,
+  GoodsReceivedNote,
   NotificationItem,
   Patient,
   Payment,
@@ -18,6 +19,7 @@ import type {
   Product,
   Purchase,
   PurchaseItem,
+  RequiredItem,
   ReturnRecord,
   Sale,
   SaleItem,
@@ -104,6 +106,8 @@ export const repositories = {
   staff: new DexieRepository<StaffMember>(db.staff),
   activityLogs: new DexieRepository<ActivityLog>(db.activityLogs),
   settings: new DexieRepository<AppSettings>(db.settings),
+  requiredItems: new DexieRepository<RequiredItem>(db.requiredItems),
+  goodsReceivedNotes: new DexieRepository<GoodsReceivedNote>(db.goodsReceivedNotes),
 }
 
 export { db }

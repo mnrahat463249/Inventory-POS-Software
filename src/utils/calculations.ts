@@ -6,6 +6,9 @@ import type {
   Expense,
   Product,
   ProductClassification,
+  Purchase,
+  PurchaseItem,
+  RequiredItem,
   ReturnRecord,
   Sale,
   SaleItem,
@@ -1271,5 +1274,346 @@ export function calculateItemDiscountAmount(params: {
   }
 
   return roundBdt(Math.min(lineGross, rawVal))
+}
+
+/* ============================================================================
+ * STEP 6 — REQUIRED ITEMS WORKSPACE & GRN / PARTIAL RECEIVING ENGINE
+ * ========================================================================== */
+
+export interface RequiredWorkspaceRow {
+  rowKey: string
+  productId?: string
+  manualRecordId?: string
+  productName: string
+  sku: string
+  barcode: string
+  manufacturer: string
+  productType: ProductClassification
+  unit: string
+  currentStock: number
+  minStock: number
+  suggestedOrderQty: number
+  unitCost: number
+  sellingPrice: number
+  isLowStock: boolean
+  isOutOfStock: boolean
+  isMarketShort: boolean
+  isManual: boolean
+  isNonCatalog: boolean
+  workflowStatus: 'pending' | 'ordered' | 'resolved'
+  linkedPurchaseNumber?: string
+  notes: string
+}
+
+/**
+ * Builds the unified Required Items / Short-Supply workspace from live batch stock
+ * plus manual/market-short requisitions without duplicating catalog products.
+ */
+export function buildRequiredItemsWorkspace(params: {
+  products: Product[]
+  batches: Batch[]
+  manualRequiredItems: RequiredItem[]
+}): RequiredWorkspaceRow[] {
+  const { products, batches, manualRequiredItems } = params
+  const rows: RequiredWorkspaceRow[] = []
+
+  // Map active (non-resolved) manual/market-short entries linked to catalog products
+  const manualByProductId = new Map<string, RequiredItem>()
+  const nonCatalogManuals: RequiredItem[] = []
+
+  for (const req of manualRequiredItems) {
+    if (req.status === 'resolved') continue
+    if (req.productId) {
+      // Keep latest active record per productId
+      if (!manualByProductId.has(req.productId)) {
+        manualByProductId.set(req.productId, req)
+      }
+    } else {
+      nonCatalogManuals.push(req)
+    }
+  }
+
+  // 1. Evaluate active physical catalog products using authoritative batch stock
+  for (const p of products) {
+    if (p.isService || isProductDeleted(p) || p.status !== 'active') continue
+
+    const currentStock = getProductAvailableBatchStock(p.id, batches)
+    const isOutOfStock = currentStock <= 0
+    const isLowStock = !isOutOfStock && currentStock <= p.minStock
+    const manual = manualByProductId.get(p.id)
+    const isMarketShort = manual?.source === 'market_short'
+    const isManual = Boolean(manual)
+
+    if (!isOutOfStock && !isLowStock && !isManual) continue
+
+    const defaultSuggest = Math.max(1, Math.max(p.minStock * 2, 10) - currentStock)
+    rows.push({
+      rowKey: `prod:${p.id}`,
+      productId: p.id,
+      manualRecordId: manual?.id,
+      productName: p.name,
+      sku: p.sku,
+      barcode: p.barcode || '',
+      manufacturer: p.manufacturer || 'Unknown',
+      productType: getEffectiveProductType(p),
+      unit: p.unit,
+      currentStock,
+      minStock: p.minStock,
+      suggestedOrderQty: manual?.requestedQuantity || defaultSuggest,
+      unitCost: p.purchasePrice,
+      sellingPrice: p.sellingPrice,
+      isLowStock,
+      isOutOfStock,
+      isMarketShort,
+      isManual,
+      isNonCatalog: false,
+      workflowStatus: manual?.status ?? 'pending',
+      linkedPurchaseNumber: manual?.linkedPurchaseNumber,
+      notes: manual?.notes || '',
+    })
+  }
+
+  // 2. Append non-catalog manually requested items
+  for (const m of nonCatalogManuals) {
+    rows.push({
+      rowKey: `manual:${m.id}`,
+      manualRecordId: m.id,
+      productName: m.productName,
+      sku: m.sku || 'NON-CATALOG',
+      barcode: m.barcode || '',
+      manufacturer: m.manufacturer || 'Unassigned',
+      productType: m.productType || 'pharmacy',
+      unit: m.unit || 'pcs',
+      currentStock: 0,
+      minStock: 0,
+      suggestedOrderQty: Math.max(1, m.requestedQuantity || 1),
+      unitCost: m.estimatedUnitCost ?? 0,
+      sellingPrice: m.estimatedUnitCost ? roundBdt(m.estimatedUnitCost * 1.2) : 0,
+      isLowStock: false,
+      isOutOfStock: false,
+      isMarketShort: m.source === 'market_short',
+      isManual: true,
+      isNonCatalog: true,
+      workflowStatus: m.status,
+      linkedPurchaseNumber: m.linkedPurchaseNumber,
+      notes: m.notes || '',
+    })
+  }
+
+  return rows
+}
+
+export interface PurchaseItemProgress {
+  ordered: number
+  received: number
+  damaged: number
+  accounted: number
+  outstanding: number
+}
+
+/**
+ * Backward-compatibly computes ordered, received, damaged, and outstanding quantities
+ * for a PurchaseItem (supporting historical purchases received before Step 6 GRNs).
+ */
+export function getPurchaseItemProgress(
+  purchase: Pick<Purchase, 'stockReceived'>,
+  item: Pick<PurchaseItem, 'quantity' | 'receivedQuantity' | 'damagedQuantity'>
+): PurchaseItemProgress {
+  const ordered = Math.max(0, item.quantity)
+  const received =
+    typeof item.receivedQuantity === 'number'
+      ? Math.max(0, item.receivedQuantity)
+      : purchase.stockReceived
+        ? ordered
+        : 0
+  const damaged = Math.max(0, item.damagedQuantity ?? 0)
+  const accounted = received + damaged
+  const outstanding = Math.max(0, ordered - accounted)
+  return { ordered, received, damaged, accounted, outstanding }
+}
+
+export interface PurchaseReceivingSummary {
+  totalOrdered: number
+  totalReceived: number
+  totalDamaged: number
+  totalOutstanding: number
+  isFullyReceived: boolean
+  isPartiallyReceived: boolean
+}
+
+export function getPurchaseReceivingSummary(
+  purchase: Pick<Purchase, 'stockReceived'>,
+  items: Pick<PurchaseItem, 'quantity' | 'receivedQuantity' | 'damagedQuantity'>[]
+): PurchaseReceivingSummary {
+  let totalOrdered = 0
+  let totalReceived = 0
+  let totalDamaged = 0
+  let totalOutstanding = 0
+
+  for (const item of items) {
+    const p = getPurchaseItemProgress(purchase, item)
+    totalOrdered += p.ordered
+    totalReceived += p.received
+    totalDamaged += p.damaged
+    totalOutstanding += p.outstanding
+  }
+
+  const isFullyReceived = totalOrdered > 0 && totalOutstanding === 0
+  const isPartiallyReceived = totalOutstanding > 0 && totalReceived + totalDamaged > 0
+  return {
+    totalOrdered,
+    totalReceived,
+    totalDamaged,
+    totalOutstanding,
+    isFullyReceived,
+    isPartiallyReceived,
+  }
+}
+
+export interface GrnLineInput {
+  purchaseItemId: string
+  acceptedQuantity: number
+  damagedQuantity: number
+  batchNumber?: string
+  manufacturingDate?: string
+  expiryDate?: string
+  unitCost?: number
+  sellingPrice?: number
+  notes?: string
+}
+
+export interface ValidatedGrnLine {
+  purchaseItem: PurchaseItem
+  batchNumber: string
+  manufacturingDate: string
+  expiryDate: string
+  orderedQuantity: number
+  previouslyReceivedQuantity: number
+  acceptedQuantity: number
+  damagedQuantity: number
+  varianceQuantity: number
+  unitCost: number
+  sellingPrice: number
+  acceptedCostTotal: number
+  damagedCostTotal: number
+  notes?: string
+}
+
+/**
+ * Validates GRN partial-receiving lines against outstanding quantities on a Purchase Order.
+ * Strictly blocks over-receipt, negative values, and empty GRNs.
+ */
+export function validateGrnReceiveLines(params: {
+  purchase: Pick<Purchase, 'purchaseNumber' | 'stockReceived' | 'status'>
+  purchaseItems: PurchaseItem[]
+  lines: GrnLineInput[]
+}): {
+  validatedLines: ValidatedGrnLine[]
+  totalAcceptedUnits: number
+  totalDamagedUnits: number
+  totalAcceptedCost: number
+  totalDamagedCost: number
+} {
+  const { purchase, purchaseItems, lines } = params
+  if (purchase.status === 'draft') {
+    throw new Error(
+      `Purchase Order ${purchase.purchaseNumber} is still a Draft. Confirm/Order it before creating a GRN.`
+    )
+  }
+
+  const itemMap = new Map(purchaseItems.map((i) => [i.id, i]))
+  const validatedLines: ValidatedGrnLine[] = []
+  let totalAcceptedUnits = 0
+  let totalDamagedUnits = 0
+  let totalAcceptedCost = 0
+  let totalDamagedCost = 0
+
+  for (const line of lines) {
+    const pi = itemMap.get(line.purchaseItemId)
+    if (!pi) continue
+
+    const accepted = Number(line.acceptedQuantity) || 0
+    const damaged = Number(line.damagedQuantity) || 0
+    if (accepted < 0 || damaged < 0 || !Number.isInteger(accepted) || !Number.isInteger(damaged)) {
+      throw new Error(`Received and damaged quantities for "${pi.productName}" must be non-negative whole numbers.`)
+    }
+    if (accepted === 0 && damaged === 0) continue
+
+    const progress = getPurchaseItemProgress(purchase, pi)
+    const totalThisGrn = accepted + damaged
+    if (totalThisGrn > progress.outstanding) {
+      throw new Error(
+        `Cannot receive ${totalThisGrn} units of "${pi.productName}" (Accepted: ${accepted}, Damaged: ${damaged}). Outstanding quantity is only ${progress.outstanding}.`
+      )
+    }
+
+    const unitCost =
+      line.unitCost !== undefined && line.unitCost >= 0 ? roundBdt(line.unitCost) : roundBdt(pi.unitCost)
+    const sellingPrice =
+      line.sellingPrice !== undefined && line.sellingPrice >= 0
+        ? roundBdt(line.sellingPrice)
+        : roundBdt(pi.sellingPrice)
+    const acceptedCostTotal = roundBdt(accepted * unitCost)
+    const damagedCostTotal = roundBdt(damaged * unitCost)
+    const varianceQuantity = Math.max(0, progress.outstanding - totalThisGrn)
+
+    totalAcceptedUnits += accepted
+    totalDamagedUnits += damaged
+    totalAcceptedCost = roundBdt(totalAcceptedCost + acceptedCostTotal)
+    totalDamagedCost = roundBdt(totalDamagedCost + damagedCostTotal)
+
+    validatedLines.push({
+      purchaseItem: pi,
+      batchNumber: (line.batchNumber || pi.batchNumber).trim() || pi.batchNumber,
+      manufacturingDate: line.manufacturingDate || pi.manufacturingDate,
+      expiryDate: line.expiryDate || pi.expiryDate,
+      orderedQuantity: pi.quantity,
+      previouslyReceivedQuantity: progress.received,
+      acceptedQuantity: accepted,
+      damagedQuantity: damaged,
+      varianceQuantity,
+      unitCost,
+      sellingPrice,
+      acceptedCostTotal,
+      damagedCostTotal,
+      notes: line.notes?.trim() || undefined,
+    })
+  }
+
+  if (validatedLines.length === 0) {
+    throw new Error('Enter accepted or damaged quantity for at least one item to record a GRN.')
+  }
+
+  return {
+    validatedLines,
+    totalAcceptedUnits,
+    totalDamagedUnits,
+    totalAcceptedCost,
+    totalDamagedCost,
+  }
+}
+
+/**
+ * Generates a unique, monotonic GRN number (`GRN-YYYY-XXXX`) guaranteed never to collide
+ * with previously issued GRN numbers even if records are deleted.
+ */
+export function formatNextGrnNumber(
+  year: number,
+  lastPersistedSeq: number,
+  existingGrnNumbers: string[]
+): { grnNumber: string; nextSeq: number } {
+  let maxSeq = Math.max(0, Math.floor(lastPersistedSeq || 0))
+  for (const code of existingGrnNumbers) {
+    const match = code.match(/(\d+)$/)
+    if (match) {
+      const parsed = Number.parseInt(match[1], 10)
+      if (Number.isFinite(parsed) && parsed > maxSeq) maxSeq = parsed
+    }
+  }
+  const nextSeq = maxSeq + 1
+  return {
+    grnNumber: `GRN-${year}-${String(nextSeq).padStart(4, '0')}`,
+    nextSeq,
+  }
 }
 
