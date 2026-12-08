@@ -1,11 +1,12 @@
 import { db, repositories } from '@/repositories'
 import {
   calculateReturnLineBreakdown,
-  calculateSaleItemNetCogs,
   calculateSaleTotals,
   calculateWeightedBatchUnitCost,
   computeMultiBatchRestockPlan,
+  isProductDeleted,
   roundBdt,
+  validateProductUniqueness,
 } from '@/utils/calculations'
 import { roundMoney } from '@/utils/currency'
 import { isExpiredDate, isExpiringSoonDate } from '@/utils/date'
@@ -192,6 +193,26 @@ export async function refreshSystemNotifications(): Promise<void> {
  * PRODUCT SERVICES
  * ========================================================================== */
 
+function validateNonNegativePrices(input: {
+  purchasePrice?: number
+  sellingPrice?: number
+  wholesalePrice?: number
+  mrp?: number
+}): void {
+  if (input.purchasePrice !== undefined && input.purchasePrice < 0) {
+    throw new Error('Purchase price cannot be negative.')
+  }
+  if (input.sellingPrice !== undefined && input.sellingPrice < 0) {
+    throw new Error('Selling price cannot be negative.')
+  }
+  if (input.wholesalePrice !== undefined && input.wholesalePrice < 0) {
+    throw new Error('Wholesale price cannot be negative.')
+  }
+  if (input.mrp !== undefined && input.mrp < 0) {
+    throw new Error('MRP cannot be negative.')
+  }
+}
+
 export async function createProduct(
   input: Omit<Product, 'id' | 'categoryName' | 'createdAt' | 'updatedAt'>
 ): Promise<Product> {
@@ -199,17 +220,36 @@ export async function createProduct(
   const cat = await repositories.categories.getById(input.categoryId)
   const actor = await getActiveActor()
 
-  // Enforce unique SKU
-  const dupSku = await db.products.where('sku').equalsIgnoreCase(input.sku).first()
-  if (dupSku) {
-    throw new Error(`A product with SKU "${input.sku}" already exists.`)
+  const trimmedSku = input.sku.trim()
+  const trimmedBarcode = (input.barcode || '').trim()
+
+  validateNonNegativePrices(input)
+
+  // Enforce unique SKU and unique non-empty barcode across all products
+  const allProducts = await db.products.toArray()
+  const uniq = validateProductUniqueness({
+    sku: trimmedSku,
+    barcode: trimmedBarcode,
+    existingProducts: allProducts,
+  })
+  if (!uniq.valid) {
+    throw new Error(uniq.error || 'Duplicate SKU or barcode.')
   }
 
   const product: Product = {
     ...input,
+    sku: trimmedSku,
+    barcode: trimmedBarcode,
+    purchasePrice: roundBdt(input.purchasePrice),
+    sellingPrice: roundBdt(input.sellingPrice),
+    wholesalePrice: roundBdt(input.wholesalePrice),
+    mrp: input.mrp !== undefined && !Number.isNaN(input.mrp) ? roundBdt(input.mrp) : undefined,
+    maxStock: input.maxStock !== undefined && input.maxStock > 0 ? Math.floor(input.maxStock) : undefined,
+    productType: input.productType ?? 'pharmacy',
     id: uid('prod'),
     categoryName: cat?.name || 'General',
     imageUrl: input.imageUrl || createMedicineSvg('default-rx', input.name, input.genericName),
+    deletedAt: undefined,
     createdAt: now,
     updatedAt: now,
   }
@@ -280,68 +320,98 @@ export async function updateProduct(
   if (!existing) throw new Error('Product not found.')
 
   const now = new Date().toISOString()
+  const nextSku = (patch.sku ?? existing.sku).trim()
+  const nextBarcode = (patch.barcode ?? existing.barcode ?? '').trim()
+
+  validateNonNegativePrices({
+    purchasePrice: patch.purchasePrice,
+    sellingPrice: patch.sellingPrice,
+    wholesalePrice: patch.wholesalePrice,
+    mrp: patch.mrp,
+  })
+
+  // Enforce unique SKU and unique non-empty barcode on edit (excluding current product)
+  const allProducts = await db.products.toArray()
+  const uniq = validateProductUniqueness({
+    sku: nextSku,
+    barcode: nextBarcode,
+    existingProducts: allProducts,
+    excludeProductId: id,
+  })
+  if (!uniq.valid) {
+    throw new Error(uniq.error || 'Duplicate SKU or barcode.')
+  }
+
   let categoryName = existing.categoryName
   if (patch.categoryId && patch.categoryId !== existing.categoryId) {
     const cat = await repositories.categories.getById(patch.categoryId)
     categoryName = cat?.name || existing.categoryName
   }
 
+  const existingBatches = await db.batches.where('productId').equals(id).toArray()
+  const hasAuthoritativeBatches = !existing.isService && existingBatches.length > 0
+
+  // Preserve batch-level inventory authority: editing product catalog details MUST NOT
+  // overwrite existing batch costs, expiry dates, or quantities.
   const updated: Product = {
     ...existing,
     ...patch,
+    sku: nextSku,
+    barcode: nextBarcode,
+    purchasePrice:
+      patch.purchasePrice !== undefined ? roundBdt(patch.purchasePrice) : existing.purchasePrice,
+    sellingPrice:
+      patch.sellingPrice !== undefined ? roundBdt(patch.sellingPrice) : existing.sellingPrice,
+    wholesalePrice:
+      patch.wholesalePrice !== undefined ? roundBdt(patch.wholesalePrice) : existing.wholesalePrice,
+    mrp:
+      'mrp' in patch
+        ? patch.mrp !== undefined && !Number.isNaN(patch.mrp)
+          ? roundBdt(patch.mrp)
+          : undefined
+        : existing.mrp,
+    maxStock:
+      'maxStock' in patch
+        ? patch.maxStock !== undefined && patch.maxStock > 0
+          ? Math.floor(patch.maxStock)
+          : undefined
+        : existing.maxStock,
+    productType: patch.productType ?? existing.productType ?? 'pharmacy',
+    // When batches exist, keep batch-managed stock/batchNumber/expiryDate authoritative
+    stock: hasAuthoritativeBatches ? existing.stock : (patch.stock ?? existing.stock),
+    batchNumber: hasAuthoritativeBatches
+      ? existing.batchNumber
+      : (patch.batchNumber ?? existing.batchNumber),
+    expiryDate: hasAuthoritativeBatches
+      ? existing.expiryDate
+      : (patch.expiryDate ?? existing.expiryDate),
+    manufacturingDate: hasAuthoritativeBatches
+      ? existing.manufacturingDate
+      : (patch.manufacturingDate ?? existing.manufacturingDate),
     categoryName,
     updatedAt: now,
   }
 
-  await repositories.products.upsert(updated)
+  await db.transaction('rw', [db.products, db.batches], async () => {
+    await db.products.put(updated)
 
-  // Keep matching primary batch metadata aligned if user edited batch/expiry/price directly
-  const existingBatches = await db.batches.where('productId').equals(id).toArray()
-  if (!updated.isService && existingBatches.length > 0) {
-    const primary = existingBatches.find((b) => b.batchNumber === existing.batchNumber) || existingBatches[0]
-    const stockDelta = (patch.stock ?? existing.stock) - existing.stock
-    const newBatchQty = Math.max(0, primary.quantity + stockDelta)
-
-    await db.batches.update(primary.id, {
-      productName: updated.name,
-      sku: updated.sku,
-      batchNumber: updated.batchNumber,
-      shelfLocation: updated.shelfLocation,
-      manufacturingDate: updated.manufacturingDate,
-      expiryDate: updated.expiryDate,
-      purchasePrice: updated.purchasePrice,
-      sellingPrice: updated.sellingPrice,
-      quantity: newBatchQty,
-      status: isExpiredDate(updated.expiryDate)
-        ? 'expired'
-        : newBatchQty > 0
-          ? 'active'
-          : 'depleted',
-      updatedAt: now,
-    })
-
-    if (stockDelta !== 0) {
-      const actor = await getActiveActor()
-      await db.stockMovements.add({
-        id: uid('mov'),
-        productId: updated.id,
-        productName: updated.name,
-        sku: updated.sku,
-        batchId: primary.id,
-        batchNumber: updated.batchNumber,
-        type: 'adjustment',
-        quantityChange: stockDelta,
-        previousStock: existing.stock,
-        newStock: updated.stock,
-        unitCost: updated.purchasePrice,
-        totalValue: roundMoney(Math.abs(stockDelta) * updated.purchasePrice),
-        referenceType: 'adjustment',
-        referenceNo: 'PROD-EDIT',
-        reason: 'Stock updated from product editor',
-        performedBy: actor.name,
-        createdAt: now,
-      })
+    // Only sync non-financial display labels (productName / sku) to existing batches;
+    // NEVER overwrite batch purchasePrice, sellingPrice, expiryDate, manufacturingDate, or quantity.
+    if (
+      hasAuthoritativeBatches &&
+      (updated.name !== existing.name || updated.sku !== existing.sku)
+    ) {
+      for (const b of existingBatches) {
+        await db.batches.update(b.id, {
+          productName: updated.name,
+          sku: updated.sku,
+          updatedAt: now,
+        })
+      }
     }
+  })
+
+  if (hasAuthoritativeBatches) {
     await syncProductFromBatches(id)
   }
 
@@ -350,15 +420,54 @@ export async function updateProduct(
   return (await repositories.products.getById(id)) ?? updated
 }
 
+/**
+ * Soft-deletes a product while preserving all batches, sales, purchases, and audit history.
+ */
 export async function deleteProduct(id: string): Promise<void> {
   const existing = await repositories.products.getById(id)
-  if (!existing) return
-  await db.transaction('rw', [db.products, db.batches], async () => {
-    await db.products.delete(id)
-    await db.batches.where('productId').equals(id).delete()
+  if (!existing || isProductDeleted(existing)) return
+  const now = new Date().toISOString()
+  await repositories.products.update(id, {
+    status: 'deleted',
+    deletedAt: now,
+    updatedAt: now,
   })
-  await logActivity('Products', 'Deleted Product', `${existing.name} (${existing.sku})`)
+  await logActivity('Products', 'Soft Deleted Product', `${existing.name} (${existing.sku})`)
   await refreshSystemNotifications()
+}
+
+/**
+ * Restores a previously soft-deleted product and re-syncs stock from its intact batches.
+ */
+export async function restoreProduct(id: string): Promise<Product> {
+  const existing = await repositories.products.getById(id)
+  if (!existing) throw new Error('Product not found.')
+  const now = new Date().toISOString()
+  await repositories.products.update(id, {
+    status: 'active',
+    deletedAt: undefined,
+    updatedAt: now,
+  })
+  if (!existing.isService) {
+    await syncProductFromBatches(id)
+  }
+  await logActivity('Products', 'Restored Product', `${existing.name} (${existing.sku})`)
+  await refreshSystemNotifications()
+  return (await repositories.products.getById(id)) ?? { ...existing, status: 'active', deletedAt: undefined }
+}
+
+export async function updateOverstockMultiplier(multiplier: number): Promise<void> {
+  const safe = Math.max(1, Math.min(50, Math.round(multiplier)))
+  const settings = await repositories.settings.getById('app_settings')
+  if (!settings) return
+  await repositories.settings.upsert({
+    ...settings,
+    inventory: {
+      ...settings.inventory,
+      overstockMultiplier: safe,
+    },
+    updatedAt: new Date().toISOString(),
+  })
 }
 
 /* ============================================================================

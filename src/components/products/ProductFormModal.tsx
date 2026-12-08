@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
-import { ImagePlus, RefreshCw, Trash2, Upload } from 'lucide-react'
+import { ImagePlus, Info, RefreshCw, Trash2, Upload } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button, Input, Label, Modal, Select, Textarea } from '@/components/common/ui'
 import { productSchema, type ProductFormValues } from '@/schemas'
-import { useBrands, useCategories, useSettings } from '@/hooks/useData'
+import { useBrands, useCategories, useProducts, useSettings } from '@/hooks/useData'
 import { createProduct, updateProduct } from '@/services/pharmacyService'
+import { getEffectiveProductType, validateProductUniqueness } from '@/utils/calculations'
 import { generateBarcodeValue } from '@/utils/barcode'
 import { processImageFileToDataUrl } from '@/utils/image'
 import type { Product } from '@/types'
@@ -24,6 +25,7 @@ export function ProductFormModal({
 }) {
   const categories = useCategories()
   const brands = useBrands()
+  const products = useProducts()
   const settings = useSettings()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [imagePreview, setImagePreview] = useState('')
@@ -31,12 +33,14 @@ export function ProductFormModal({
 
   const today = new Date().toISOString().slice(0, 10)
   const nextYear = new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10)
+  const isEditingPhysical = Boolean(product && !product.isService)
 
   const {
     register,
     handleSubmit,
     reset,
     setValue,
+    setError,
     formState: { errors, isSubmitting },
   } = useForm<ProductFormValues>({
     resolver: zodResolver(productSchema) as never,
@@ -51,15 +55,18 @@ export function ProductFormModal({
       description: '',
       purchasePrice: 0,
       sellingPrice: 0,
+      mrp: '',
       wholesalePrice: 0,
       unit: 'tab',
       stock: 0,
       minStock: settings?.inventory.lowStockThreshold ?? 15,
+      maxStock: '',
       batchNumber: '',
       shelfLocation: '',
       manufacturingDate: today,
       expiryDate: nextYear,
       prescriptionRequired: false,
+      productType: 'pharmacy',
       isService: false,
       vatRate: settings?.pos.vatRate ?? 0,
       imageUrl: '',
@@ -75,25 +82,28 @@ export function ProductFormModal({
         genericName: product.genericName,
         brand: product.brand,
         sku: product.sku,
-        barcode: product.barcode,
+        barcode: product.barcode || '',
         categoryId: product.categoryId,
         manufacturer: product.manufacturer,
         description: product.description,
         purchasePrice: product.purchasePrice,
         sellingPrice: product.sellingPrice,
+        mrp: product.mrp !== undefined ? product.mrp : '',
         wholesalePrice: product.wholesalePrice,
         unit: product.unit,
         stock: product.stock,
         minStock: product.minStock,
+        maxStock: product.maxStock !== undefined ? product.maxStock : '',
         batchNumber: product.batchNumber,
         shelfLocation: product.shelfLocation || '',
         manufacturingDate: product.manufacturingDate,
         expiryDate: product.expiryDate,
         prescriptionRequired: product.prescriptionRequired,
+        productType: getEffectiveProductType(product),
         isService: Boolean(product.isService),
         vatRate: product.vatRate,
         imageUrl: product.imageUrl,
-        status: product.status,
+        status: product.status === 'deleted' ? 'active' : product.status,
       })
       setImagePreview(product.imageUrl || '')
     } else {
@@ -113,15 +123,18 @@ export function ProductFormModal({
         description: '',
         purchasePrice: 0,
         sellingPrice: 0,
+        mrp: '',
         wholesalePrice: 0,
         unit: 'tab',
         stock: 0,
         minStock: settings?.inventory.lowStockThreshold ?? 15,
+        maxStock: '',
         batchNumber: batch,
         shelfLocation: 'A-01-01',
         manufacturingDate: today,
         expiryDate: nextYear,
         prescriptionRequired: false,
+        productType: 'pharmacy',
         isService: false,
         vatRate: 0,
         imageUrl: '',
@@ -154,9 +167,33 @@ export function ProductFormModal({
   }
 
   const onSubmit = async (values: ProductFormValues) => {
+    // Immediate client-side uniqueness check for crisp inline feedback
+    const uniq = validateProductUniqueness({
+      sku: values.sku,
+      barcode: values.barcode,
+      existingProducts: products,
+      excludeProductId: product?.id,
+    })
+    if (!uniq.valid) {
+      if (uniq.field) {
+        setError(uniq.field, { type: 'manual', message: uniq.error || 'Duplicate value' })
+      }
+      toast.error(uniq.error || 'Duplicate SKU or barcode')
+      return
+    }
+
     try {
+      const parsedMrp =
+        values.mrp === '' || values.mrp === undefined ? undefined : Number(values.mrp)
+      const parsedMaxStock =
+        values.maxStock === '' || values.maxStock === undefined ? undefined : Number(values.maxStock)
+
       const payload = {
         ...values,
+        sku: values.sku.trim(),
+        barcode: (values.barcode || '').trim(),
+        mrp: parsedMrp,
+        maxStock: parsedMaxStock,
         imageUrl: imagePreview,
       }
       if (product) {
@@ -168,7 +205,13 @@ export function ProductFormModal({
       }
       onOpenChange(false)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to save product')
+      const message = err instanceof Error ? err.message : 'Failed to save product'
+      if (message.toLowerCase().includes('sku')) {
+        setError('sku', { type: 'manual', message })
+      } else if (message.toLowerCase().includes('barcode')) {
+        setError('barcode', { type: 'manual', message })
+      }
+      toast.error(message)
     }
   }
 
@@ -236,12 +279,19 @@ export function ProductFormModal({
           </div>
         </div>
 
-        {/* Basic Info */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        {/* Basic Info & Classification */}
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
           <div className="sm:col-span-2">
             <Label>Product Name *</Label>
             <Input {...register('name')} placeholder="e.g. Napa Extra 500mg" />
             {errors.name && <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.name.message}</p>}
+          </div>
+          <div>
+            <Label>Classification *</Label>
+            <Select {...register('productType')}>
+              <option value="pharmacy">Pharmacy</option>
+              <option value="non_pharmacy">None-Pharmacy</option>
+            </Select>
           </div>
           <div>
             <Label>Category *</Label>
@@ -288,14 +338,14 @@ export function ProductFormModal({
         {/* Identifiers */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
-            <Label>SKU *</Label>
+            <Label>SKU * (Unique)</Label>
             <Input {...register('sku')} placeholder="TAB-000025" />
             {errors.sku && <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.sku.message}</p>}
           </div>
           <div>
-            <Label>Barcode *</Label>
+            <Label>Barcode (Unique if set)</Label>
             <div className="flex gap-1.5">
-              <Input {...register('barcode')} placeholder="8941001000250" />
+              <Input {...register('barcode')} placeholder="Optional or auto-generate" />
               <Button
                 type="button"
                 variant="secondary"
@@ -326,7 +376,7 @@ export function ProductFormModal({
         </div>
 
         {/* Pricing in BDT */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
           <div>
             <Label>Purchase Price (৳) *</Label>
             <Input type="number" step="0.01" min="0" {...register('purchasePrice')} />
@@ -336,14 +386,24 @@ export function ProductFormModal({
           </div>
           <div>
             <Label>Selling Price (৳) *</Label>
-            <Input type="number" step="0.01" min="0.01" {...register('sellingPrice')} />
+            <Input type="number" step="0.01" min="0" {...register('sellingPrice')} />
             {errors.sellingPrice && (
               <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.sellingPrice.message}</p>
             )}
           </div>
           <div>
-            <Label>Wholesale Price (৳)</Label>
+            <Label>MRP (৳)</Label>
+            <Input type="number" step="0.01" min="0" placeholder="Max Retail" {...register('mrp')} />
+            {errors.mrp && (
+              <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.mrp.message}</p>
+            )}
+          </div>
+          <div>
+            <Label>Wholesale (৳)</Label>
             <Input type="number" step="0.01" min="0" {...register('wholesalePrice')} />
+            {errors.wholesalePrice && (
+              <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.wholesalePrice.message}</p>
+            )}
           </div>
           <div>
             <Label>VAT (%)</Label>
@@ -352,10 +412,20 @@ export function ProductFormModal({
         </div>
 
         {/* Stock & Batch */}
+        {isEditingPhysical && (
+          <div className="flex items-start gap-2 rounded-md border border-[#E5EAF0] bg-[#F8FAFC] px-3 py-2 text-[11px] text-[#475569]">
+            <Info className="h-3.5 w-3.5 text-[#328CC6] shrink-0 mt-0.5" />
+            <span>
+              Batch quantities, unit costs, and expiry dates are managed authoritatively in{' '}
+              <strong>Purchases</strong> and <strong>Inventory / Batches</strong>. Editing product catalog details here preserves existing batch history untouched.
+            </span>
+          </div>
+        )}
+
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div>
-            <Label>Stock Quantity *</Label>
-            <Input type="number" min="0" {...register('stock')} />
+            <Label>{isEditingPhysical ? 'Batch Stock (Read-only)' : 'Opening Stock *'}</Label>
+            <Input type="number" min="0" disabled={isEditingPhysical} {...register('stock')} />
             {errors.stock && <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.stock.message}</p>}
           </div>
           <div>
@@ -363,10 +433,10 @@ export function ProductFormModal({
             <Input type="number" min="0" {...register('minStock')} />
           </div>
           <div>
-            <Label>Batch Number *</Label>
-            <Input {...register('batchNumber')} placeholder="BTH-2601" />
-            {errors.batchNumber && (
-              <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.batchNumber.message}</p>
+            <Label>Max Stock (Overstock)</Label>
+            <Input type="number" min="0" placeholder="Auto (× multiplier)" {...register('maxStock')} />
+            {errors.maxStock && (
+              <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.maxStock.message}</p>
             )}
           </div>
           <div>
@@ -375,14 +445,21 @@ export function ProductFormModal({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+          <div>
+            <Label>{isEditingPhysical ? 'Primary Batch (Read-only)' : 'Opening Batch # *'}</Label>
+            <Input disabled={isEditingPhysical} {...register('batchNumber')} placeholder="BTH-2601" />
+            {errors.batchNumber && (
+              <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.batchNumber.message}</p>
+            )}
+          </div>
           <div>
             <Label>Manufacturing Date *</Label>
-            <Input type="date" {...register('manufacturingDate')} />
+            <Input type="date" disabled={isEditingPhysical} {...register('manufacturingDate')} />
           </div>
           <div>
             <Label>Expiry Date *</Label>
-            <Input type="date" {...register('expiryDate')} />
+            <Input type="date" disabled={isEditingPhysical} {...register('expiryDate')} />
             {errors.expiryDate && (
               <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.expiryDate.message}</p>
             )}

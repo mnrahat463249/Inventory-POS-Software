@@ -1,12 +1,18 @@
 import React, { useMemo, useRef, useState } from 'react'
 import type { ColumnDef } from '@tanstack/react-table'
 import {
+  AlertTriangle,
+  Archive,
   Barcode,
+  Boxes,
+  Clock,
   Download,
   Edit,
   Eye,
+  Flame,
   Plus,
   Printer,
+  RotateCcw,
   Trash2,
   Upload,
 } from 'lucide-react'
@@ -14,6 +20,7 @@ import { toast } from 'sonner'
 import {
   Badge,
   Button,
+  Card,
   ConfirmDialog,
   Input,
   Modal,
@@ -23,8 +30,26 @@ import {
 } from '@/components/common/ui'
 import { DataTable } from '@/components/common/DataTable'
 import { ProductFormModal } from '@/components/products/ProductFormModal'
-import { useCategories, useProducts, useSettings } from '@/hooks/useData'
-import { createProduct, deleteProduct } from '@/services/pharmacyService'
+import {
+  useBatches,
+  useCategories,
+  useProducts,
+  useSaleItems,
+  useSales,
+  useSettings,
+} from '@/hooks/useData'
+import {
+  createProduct,
+  deleteProduct,
+  restoreProduct,
+  updateOverstockMultiplier,
+} from '@/services/pharmacyService'
+import {
+  calculateBatchInventoryValuation,
+  calculateProductIntelligence,
+  getEffectiveProductType,
+  isProductDeleted,
+} from '@/utils/calculations'
 import { formatCurrency } from '@/utils/currency'
 import { formatDate, isExpiredDate, isExpiringSoonDate } from '@/utils/date'
 import { exportToCsv } from '@/utils/export'
@@ -32,12 +57,21 @@ import { generateBarcodeValue, renderBarcodeToSvgString } from '@/utils/barcode'
 import { printProductBarcodes } from '@/utils/printTemplates'
 import type { Product } from '@/types'
 
+type ProductViewTab = 'all' | 'running' | 'slow_moving' | 'overstock' | 'deleted'
+type SlowMovingWindow = 30 | 60 | 90
+
 export function ProductsPage() {
   const products = useProducts()
+  const batches = useBatches()
+  const sales = useSales()
+  const saleItems = useSaleItems()
   const categories = useCategories()
   const settings = useSettings()
   const importInputRef = useRef<HTMLInputElement>(null)
 
+  const [viewTab, setViewTab] = useState<ProductViewTab>('all')
+  const [slowWindow, setSlowWindow] = useState<SlowMovingWindow>(30)
+  const [classificationFilter, setClassificationFilter] = useState<'all' | 'pharmacy' | 'non_pharmacy'>('all')
   const [categoryFilter, setCategoryFilter] = useState('all')
   const [statusFilter, setStatusFilter] = useState('all')
   const [formOpen, setFormOpen] = useState(false)
@@ -47,48 +81,117 @@ export function ProductsPage() {
   const [barcodeCopies, setBarcodeCopies] = useState(6)
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null)
 
+  const overstockMultiplier = settings?.inventory.overstockMultiplier ?? 3
+  const expiryAlertDays = settings?.inventory.expiryAlertDays ?? 90
+
+  const intelligence = useMemo(
+    () =>
+      calculateProductIntelligence({
+        products,
+        batches,
+        sales,
+        saleItems,
+        overstockMultiplier,
+      }),
+    [products, batches, sales, saleItems, overstockMultiplier]
+  )
+
+  const batchValuation = useMemo(
+    () => calculateBatchInventoryValuation(batches, products, expiryAlertDays),
+    [batches, products, expiryAlertDays]
+  )
+
   const filtered = useMemo(() => {
-    return products.filter((p) => {
+    const list = products.filter((p) => {
+      const info = intelligence.byProductId.get(p.id)
+      const deleted = isProductDeleted(p)
+
+      if (viewTab === 'deleted') {
+        if (!deleted) return false
+      } else {
+        if (deleted) return false
+      }
+
+      if (viewTab === 'running' && !info?.isRunning) return false
+      if (viewTab === 'slow_moving') {
+        if (slowWindow === 30 && !info?.slowMoving30) return false
+        if (slowWindow === 60 && !info?.slowMoving60) return false
+        if (slowWindow === 90 && !info?.slowMoving90) return false
+      }
+      if (viewTab === 'overstock' && !info?.isOverstock) return false
+
+      if (classificationFilter !== 'all' && getEffectiveProductType(p) !== classificationFilter) {
+        return false
+      }
       if (categoryFilter !== 'all' && p.categoryId !== categoryFilter) return false
-      if (statusFilter === 'low' && (p.isService || p.stock > p.minStock || p.stock <= 0)) return false
-      if (statusFilter === 'oos' && (p.isService || p.stock > 0)) return false
-      if (statusFilter === 'rx' && !p.prescriptionRequired) return false
-      if (statusFilter === 'active' && p.status !== 'active') return false
-      if (statusFilter === 'inactive' && p.status === 'active') return false
+
+      if (viewTab !== 'deleted') {
+        const availStock = info?.availableBatchStock ?? p.stock
+        if (statusFilter === 'low' && (p.isService || availStock > p.minStock || availStock <= 0)) {
+          return false
+        }
+        if (statusFilter === 'oos' && (p.isService || availStock > 0)) return false
+        if (statusFilter === 'rx' && !p.prescriptionRequired) return false
+        if (statusFilter === 'active' && p.status !== 'active') return false
+        if (statusFilter === 'inactive' && p.status === 'active') return false
+      }
       return true
     })
-  }, [products, categoryFilter, statusFilter])
 
-  const stats = useMemo(() => {
-    const active = products.filter((p) => p.status === 'active').length
-    const rxCount = products.filter((p) => p.prescriptionRequired).length
-    const lowStock = products.filter((p) => !p.isService && p.stock > 0 && p.stock <= p.minStock).length
-    const totalValue = products.reduce((s, p) => s + (p.isService ? 0 : p.stock * p.purchasePrice), 0)
-    return { active, rxCount, lowStock, totalValue }
-  }, [products])
+    if (viewTab === 'running') {
+      return [...list].sort(
+        (a, b) =>
+          (intelligence.byProductId.get(b.id)?.netUnitsSold30d ?? 0) -
+          (intelligence.byProductId.get(a.id)?.netUnitsSold30d ?? 0)
+      )
+    }
+    if (viewTab === 'overstock') {
+      return [...list].sort(
+        (a, b) =>
+          (intelligence.byProductId.get(b.id)?.overstockExcessUnits ?? 0) -
+          (intelligence.byProductId.get(a.id)?.overstockExcessUnits ?? 0)
+      )
+    }
+    return list
+  }, [
+    products,
+    intelligence,
+    viewTab,
+    slowWindow,
+    classificationFilter,
+    categoryFilter,
+    statusFilter,
+  ])
 
   const handleExportCsv = () => {
     exportToCsv(
-      filtered.map((p) => ({
-        Name: p.name,
-        Generic: p.genericName,
-        Brand: p.brand,
-        SKU: p.sku,
-        Barcode: p.barcode,
-        Category: p.categoryName,
-        Manufacturer: p.manufacturer,
-        PurchasePriceBDT: p.purchasePrice,
-        SellingPriceBDT: p.sellingPrice,
-        WholesalePriceBDT: p.wholesalePrice,
-        Unit: p.unit,
-        Stock: p.stock,
-        MinStock: p.minStock,
-        Batch: p.batchNumber,
-        ExpiryDate: p.expiryDate,
-        Rx: p.prescriptionRequired ? 'Yes' : 'No',
-        Status: p.status,
-      })),
-      `demo-pharmacy-products-${new Date().toISOString().slice(0, 10)}.csv`
+      filtered.map((p) => {
+        const info = intelligence.byProductId.get(p.id)
+        return {
+          Name: p.name,
+          Generic: p.genericName,
+          Brand: p.brand,
+          Classification: getEffectiveProductType(p) === 'non_pharmacy' ? 'None-Pharmacy' : 'Pharmacy',
+          SKU: p.sku,
+          Barcode: p.barcode,
+          Category: p.categoryName,
+          Manufacturer: p.manufacturer,
+          PurchasePriceBDT: p.purchasePrice,
+          SellingPriceBDT: p.sellingPrice,
+          MRP_BDT: p.mrp ?? '',
+          WholesalePriceBDT: p.wholesalePrice,
+          Unit: p.unit,
+          AvailableBatchStock: p.isService ? 0 : (info?.availableBatchStock ?? p.stock),
+          MinStock: p.minStock,
+          MaxStock: p.maxStock ?? '',
+          Batch: p.batchNumber,
+          ExpiryDate: p.expiryDate,
+          Rx: p.prescriptionRequired ? 'Yes' : 'No',
+          Status: p.status,
+          DeletedAt: p.deletedAt ?? '',
+        }
+      }),
+      `demo-pharmacy-products-${viewTab}-${new Date().toISOString().slice(0, 10)}.csv`
     )
     toast.success(`Exported ${filtered.length} products to CSV`)
   }
@@ -119,6 +222,9 @@ export function ProductsPage() {
         if (!name) continue
         const catName = get('category').toLowerCase()
         const matchedCat = categories.find((c) => c.name.toLowerCase() === catName)
+        const rawType = get('classification').toLowerCase()
+        const productType = rawType.includes('non') ? 'non_pharmacy' : 'pharmacy'
+        const rawMrp = get('mrp')
         await createProduct({
           name,
           genericName: get('generic') || name,
@@ -128,9 +234,10 @@ export function ProductsPage() {
           categoryId: matchedCat?.id || defaultCatId,
           manufacturer: get('manufacturer') || 'Pharmaceuticals Ltd.',
           description: get('description') || '',
-          purchasePrice: Number(get('purchase')) || 10,
-          sellingPrice: Number(get('selling') || get('price')) || 15,
-          wholesalePrice: Number(get('wholesale')) || 12,
+          purchasePrice: Math.max(0, Number(get('purchase')) || 10),
+          sellingPrice: Math.max(0, Number(get('selling') || get('price')) || 15),
+          mrp: rawMrp ? Math.max(0, Number(rawMrp)) : undefined,
+          wholesalePrice: Math.max(0, Number(get('wholesale')) || 12),
           unit: get('unit') || 'tab',
           stock: Math.max(0, Number(get('stock')) || 10),
           minStock: Math.max(0, Number(get('min')) || 10),
@@ -139,6 +246,7 @@ export function ProductsPage() {
           manufacturingDate: today,
           expiryDate: get('expiry') || nextYear,
           prescriptionRequired: get('rx').toLowerCase() === 'yes',
+          productType,
           vatRate: 0,
           imageUrl: '',
           status: 'active',
@@ -153,6 +261,15 @@ export function ProductsPage() {
     }
   }
 
+  const handleRestore = async (p: Product) => {
+    try {
+      await restoreProduct(p.id)
+      toast.success(`Restored "${p.name}" to active catalog`)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to restore product')
+    }
+  }
+
   const columns = useMemo<ColumnDef<Product, unknown>[]>(
     () => [
       {
@@ -160,20 +277,30 @@ export function ProductsPage() {
         header: 'Product',
         cell: ({ row }) => {
           const p = row.original
+          const pType = getEffectiveProductType(p)
           return (
-            <div className="flex items-center gap-2 min-w-[155px] max-w-[205px]">
+            <div className="flex items-center gap-2 min-w-[175px] max-w-[230px]">
               <img
                 src={p.imageUrl}
                 alt={p.name}
                 className="h-8 w-8 rounded border border-[#E5EAF0] bg-[#F8FAFC] object-contain p-0.5 shrink-0"
               />
               <div className="min-w-0">
-                <div className="font-semibold text-[#202B3C] flex items-center gap-1">
+                <div className="font-semibold text-[#202B3C] flex items-center gap-1 flex-wrap">
                   <span className="truncate">{p.name}</span>
                   {p.prescriptionRequired && <Badge variant="solidDanger">Rx</Badge>}
                 </div>
-                <div className="text-[10.5px] text-[#7B8494] truncate">
-                  {p.genericName}
+                <div className="text-[10.5px] text-[#7B8494] truncate flex items-center gap-1.5">
+                  <span className="truncate">{p.genericName}</span>
+                  <span
+                    className={`shrink-0 rounded px-1 py-0.2 text-[9.5px] font-medium ${
+                      pType === 'non_pharmacy'
+                        ? 'bg-[#FEF6E7] text-[#B87514]'
+                        : 'bg-[#EBF5FB] text-[#328CC6]'
+                    }`}
+                  >
+                    {pType === 'non_pharmacy' ? 'None-Pharmacy' : 'Pharmacy'}
+                  </span>
                 </div>
               </div>
             </div>
@@ -186,7 +313,9 @@ export function ProductsPage() {
         cell: ({ row }) => (
           <div>
             <div className="font-medium text-[#202B3C]">{row.original.sku}</div>
-            <div className="text-[10px] text-[#7B8494] font-mono">{row.original.barcode}</div>
+            <div className="text-[10px] text-[#7B8494] font-mono">
+              {row.original.barcode || 'No barcode'}
+            </div>
           </div>
         ),
       },
@@ -202,33 +331,79 @@ export function ProductsPage() {
       },
       {
         accessorKey: 'sellingPrice',
-        header: 'Price (BDT)',
-        cell: ({ row }) => (
-          <span className="font-semibold text-[#328CC6]">
-            {formatCurrency(row.original.sellingPrice)}
-            <span className="text-[10px] text-[#7B8494] font-normal">/{row.original.unit}</span>
-          </span>
-        ),
+        header: 'Price / MRP',
+        cell: ({ row }) => {
+          const p = row.original
+          return (
+            <div>
+              <span className="font-semibold text-[#328CC6]">
+                {formatCurrency(p.sellingPrice)}
+                <span className="text-[10px] text-[#7B8494] font-normal">/{p.unit}</span>
+              </span>
+              {p.mrp !== undefined && (
+                <div className="text-[10px] text-[#7B8494]">MRP: {formatCurrency(p.mrp)}</div>
+              )}
+            </div>
+          )
+        },
       },
       {
         accessorKey: 'stock',
-        header: 'Stock',
+        header: 'Batch Stock',
         cell: ({ row }) => {
           const p = row.original
+          const info = intelligence.byProductId.get(p.id)
           if (p.isService) return <Badge variant="primary">Service</Badge>
-          if (p.stock <= 0) return <Badge variant="danger">Out (0)</Badge>
-          if (p.stock <= p.minStock) return <Badge variant="warning">Low ({p.stock})</Badge>
-          return <Badge variant="success">{p.stock} {p.unit}</Badge>
+          const avail = info?.availableBatchStock ?? p.stock
+          return (
+            <div className="space-y-0.5">
+              {avail <= 0 ? (
+                <Badge variant="danger">Out (0)</Badge>
+              ) : avail <= p.minStock ? (
+                <Badge variant="warning">Low ({avail})</Badge>
+              ) : info?.isOverstock ? (
+                <Badge variant="primary">
+                  Overstock ({avail} · +{info.overstockExcessUnits})
+                </Badge>
+              ) : (
+                <Badge variant="success">
+                  {avail} {p.unit}
+                </Badge>
+              )}
+              {info && viewTab === 'running' && (
+                <div className="text-[10px] font-medium text-[#299D50]">
+                  Sold {info.netUnitsSold30d} u (30d)
+                </div>
+              )}
+              {info && viewTab === 'slow_moving' && (
+                <div className="text-[10px] font-medium text-[#B87514]">
+                  0 sold in {slowWindow}d (age {info.ageDays}d)
+                </div>
+              )}
+              {info && viewTab === 'overstock' && (
+                <div className="text-[10px] text-[#7B8494]">
+                  Limit: {info.overstockThreshold} {p.unit}
+                </div>
+              )}
+            </div>
+          )
         },
       },
       {
         accessorKey: 'expiryDate',
-        header: 'Batch / Expiry',
+        header: viewTab === 'deleted' ? 'Deleted On' : 'Batch / Expiry',
         cell: ({ row }) => {
           const p = row.original
+          if (viewTab === 'deleted') {
+            return (
+              <div className="text-[11px] text-[#D94B4B] font-medium">
+                {p.deletedAt ? formatDate(p.deletedAt) : 'Soft Deleted'}
+              </div>
+            )
+          }
           if (p.isService) return <span className="text-[#7B8494]">—</span>
           const expired = isExpiredDate(p.expiryDate)
-          const soon = isExpiringSoonDate(p.expiryDate, settings?.inventory.expiryAlertDays ?? 90)
+          const soon = isExpiringSoonDate(p.expiryDate, expiryAlertDays)
           return (
             <div>
               <div className="text-[11px] font-medium">{p.batchNumber}</div>
@@ -249,6 +424,29 @@ export function ProductsPage() {
         enableSorting: false,
         cell: ({ row }) => {
           const p = row.original
+          if (isProductDeleted(p)) {
+            return (
+              <div className="flex items-center gap-1">
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  title="View Details"
+                  onClick={() => setViewingProduct(p)}
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  size="sm"
+                  variant="success"
+                  title="Restore Product"
+                  onClick={() => handleRestore(p)}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Restore
+                </Button>
+              </div>
+            )
+          }
           return (
             <div className="flex items-center gap-1">
               <Button
@@ -259,17 +457,19 @@ export function ProductsPage() {
               >
                 <Eye className="h-3.5 w-3.5" />
               </Button>
-              <Button
-                size="icon"
-                variant="ghost"
-                title="Generate & Print Barcode"
-                onClick={() => {
-                  setBarcodeProduct(p)
-                  setBarcodeCopies(6)
-                }}
-              >
-                <Barcode className="h-3.5 w-3.5" />
-              </Button>
+              {p.barcode && (
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  title="Generate & Print Barcode"
+                  onClick={() => {
+                    setBarcodeProduct(p)
+                    setBarcodeCopies(6)
+                  }}
+                >
+                  <Barcode className="h-3.5 w-3.5" />
+                </Button>
+              )}
               <Button
                 size="icon"
                 variant="ghost"
@@ -284,7 +484,7 @@ export function ProductsPage() {
               <Button
                 size="icon"
                 variant="ghost"
-                title="Delete Product"
+                title="Soft Delete Product"
                 className="text-[#D94B4B] hover:bg-[#FEF2F2]"
                 onClick={() => setDeletingProduct(p)}
               >
@@ -295,14 +495,14 @@ export function ProductsPage() {
         },
       },
     ],
-    [settings?.inventory.expiryAlertDays]
+    [intelligence, viewTab, slowWindow, expiryAlertDays]
   )
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="Product Management"
-        subtitle="Manage pharmacy catalog, custom product images, pricing in BDT, and barcodes."
+        subtitle="Manage Pharmacy & None-Pharmacy catalog, MRP, SKU/barcode uniqueness, batch-authoritative stock, velocity analytics, and soft-deleted items."
         breadcrumbs={[{ label: 'Catalog' }, { label: 'Products' }]}
         actions={
           <>
@@ -334,16 +534,135 @@ export function ProductsPage() {
         }
       />
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <StatCard label="Total Products" value={products.length} subtext={`${stats.active} active`} />
-        <StatCard label="Prescription (Rx)" value={stats.rxCount} tone="danger" />
-        <StatCard label="Low Stock Alerts" value={stats.lowStock} tone="warning" />
+      {/* Summary KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <StatCard
-          label="Inventory Cost Value"
-          value={formatCurrency(stats.totalValue)}
+          label="Active Catalog"
+          value={intelligence.pharmacyCount + intelligence.nonPharmacyCount}
+          subtext={`Pharmacy: ${intelligence.pharmacyCount} · None-Pharmacy: ${intelligence.nonPharmacyCount}`}
+          icon={<Boxes className="h-4 w-4" />}
+          tone="primary"
+        />
+        <StatCard
+          label="Running Products"
+          value={intelligence.runningCount}
+          subtext="Net sales in last 30d"
+          icon={<Flame className="h-4 w-4" />}
+          tone="success"
+        />
+        <StatCard
+          label="Slow-Moving (30/60/90d)"
+          value={`${intelligence.slowMoving30Count} / ${intelligence.slowMoving60Count} / ${intelligence.slowMoving90Count}`}
+          subtext="Excludes newly added items"
+          icon={<Clock className="h-4 w-4" />}
+          tone="warning"
+        />
+        <StatCard
+          label="Overstock Items"
+          value={intelligence.overstockCount}
+          subtext={`Threshold: ${overstockMultiplier}× min stock`}
+          icon={<AlertTriangle className="h-4 w-4" />}
+          tone="primary"
+        />
+        <StatCard
+          label="Sellable Batch Cost"
+          value={formatCurrency(batchValuation.sellableCostValue)}
+          subtext={`Deleted items: ${intelligence.deletedCount}`}
           tone="success"
         />
       </div>
+
+      {/* View Tabs & Contextual Controls */}
+      <Card className="p-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant={viewTab === 'all' ? 'primary' : 'secondary'}
+              onClick={() => setViewTab('all')}
+            >
+              All Items ({intelligence.pharmacyCount + intelligence.nonPharmacyCount})
+            </Button>
+            <Button
+              size="sm"
+              variant={viewTab === 'running' ? 'primary' : 'secondary'}
+              onClick={() => setViewTab('running')}
+            >
+              <Flame className="h-3.5 w-3.5" />
+              Running ({intelligence.runningCount})
+            </Button>
+            <Button
+              size="sm"
+              variant={viewTab === 'slow_moving' ? 'primary' : 'secondary'}
+              onClick={() => setViewTab('slow_moving')}
+            >
+              <Clock className="h-3.5 w-3.5" />
+              Slow-Moving (
+              {slowWindow === 30
+                ? intelligence.slowMoving30Count
+                : slowWindow === 60
+                  ? intelligence.slowMoving60Count
+                  : intelligence.slowMoving90Count}
+              )
+            </Button>
+            <Button
+              size="sm"
+              variant={viewTab === 'overstock' ? 'primary' : 'secondary'}
+              onClick={() => setViewTab('overstock')}
+            >
+              <AlertTriangle className="h-3.5 w-3.5" />
+              Overstock ({intelligence.overstockCount})
+            </Button>
+            <Button
+              size="sm"
+              variant={viewTab === 'deleted' ? 'danger' : 'secondary'}
+              onClick={() => setViewTab('deleted')}
+            >
+              <Archive className="h-3.5 w-3.5" />
+              Deleted Items ({intelligence.deletedCount})
+            </Button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {viewTab === 'slow_moving' && (
+              <div className="flex items-center gap-1">
+                <span className="text-[11px] font-medium text-[#7B8494] mr-1">No sales in:</span>
+                {([30, 60, 90] as const).map((days) => (
+                  <Button
+                    key={days}
+                    size="sm"
+                    variant={slowWindow === days ? 'primary' : 'secondary'}
+                    onClick={() => setSlowWindow(days)}
+                  >
+                    {days}d
+                  </Button>
+                ))}
+              </div>
+            )}
+
+            {viewTab === 'overstock' && (
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-medium text-[#7B8494]">Overstock Threshold:</span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={50}
+                  aria-label="Overstock multiplier"
+                  className="h-8 w-16 text-xs text-center"
+                  value={overstockMultiplier}
+                  onChange={(e) => {
+                    const val = Number(e.target.value)
+                    if (val >= 1 && val <= 50) {
+                      void updateOverstockMultiplier(val)
+                    }
+                  }}
+                />
+                <span className="text-[11px] text-[#7B8494]">× Min Stock</span>
+              </div>
+            )}
+          </div>
+        </div>
+      </Card>
 
       <DataTable
         data={filtered}
@@ -352,6 +671,19 @@ export function ProductsPage() {
         toolbarRight={
           <>
             <Select
+              aria-label="Filter by classification"
+              value={classificationFilter}
+              onChange={(e) =>
+                setClassificationFilter(e.target.value as 'all' | 'pharmacy' | 'non_pharmacy')
+              }
+              className="w-36 h-8"
+            >
+              <option value="all">All Types</option>
+              <option value="pharmacy">Pharmacy ({intelligence.pharmacyCount})</option>
+              <option value="non_pharmacy">None-Pharmacy ({intelligence.nonPharmacyCount})</option>
+            </Select>
+            <Select
+              aria-label="Filter by category"
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value)}
               className="w-40 h-8"
@@ -363,18 +695,21 @@ export function ProductsPage() {
                 </option>
               ))}
             </Select>
-            <Select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="w-36 h-8"
-            >
-              <option value="all">All Status</option>
-              <option value="active">Active</option>
-              <option value="inactive">Inactive</option>
-              <option value="rx">Rx Only</option>
-              <option value="low">Low Stock</option>
-              <option value="oos">Out of Stock</option>
-            </Select>
+            {viewTab !== 'deleted' && (
+              <Select
+                aria-label="Filter by status"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="w-36 h-8"
+              >
+                <option value="all">All Status</option>
+                <option value="active">Active</option>
+                <option value="inactive">Inactive</option>
+                <option value="rx">Rx Only</option>
+                <option value="low">Low Stock</option>
+                <option value="oos">Out of Stock</option>
+              </Select>
+            )}
           </>
         }
       />
@@ -397,19 +732,34 @@ export function ProductsPage() {
                 className="h-28 w-36 rounded-lg border border-[#E5EAF0] bg-[#F8FAFC] object-contain p-2 shrink-0"
               />
               <div className="space-y-1 flex-1">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="text-sm font-bold text-[#202B3C]">{viewingProduct.name}</h3>
                   {viewingProduct.prescriptionRequired && <Badge variant="solidDanger">Rx</Badge>}
+                  <Badge
+                    variant={
+                      getEffectiveProductType(viewingProduct) === 'non_pharmacy'
+                        ? 'warning'
+                        : 'primary'
+                    }
+                  >
+                    {getEffectiveProductType(viewingProduct) === 'non_pharmacy'
+                      ? 'None-Pharmacy'
+                      : 'Pharmacy'}
+                  </Badge>
+                  {isProductDeleted(viewingProduct) && <Badge variant="danger">Deleted</Badge>}
                 </div>
                 <div className="text-[#7B8494]">Generic: {viewingProduct.genericName}</div>
                 <div className="text-[#7B8494]">
                   Brand: {viewingProduct.brand} • Manufacturer: {viewingProduct.manufacturer}
                 </div>
                 <div className="text-[#7B8494]">
-                  SKU: {viewingProduct.sku} • Barcode: {viewingProduct.barcode}
+                  SKU: {viewingProduct.sku} • Barcode: {viewingProduct.barcode || 'None'}
                 </div>
                 <div className="pt-1 flex flex-wrap gap-2">
                   <Badge variant="primary">Selling: {formatCurrency(viewingProduct.sellingPrice)}</Badge>
+                  {viewingProduct.mrp !== undefined && (
+                    <Badge variant="success">MRP: {formatCurrency(viewingProduct.mrp)}</Badge>
+                  )}
                   <Badge variant="default">Cost: {formatCurrency(viewingProduct.purchasePrice)}</Badge>
                   <Badge variant="default">Wholesale: {formatCurrency(viewingProduct.wholesalePrice)}</Badge>
                 </div>
@@ -417,9 +767,11 @@ export function ProductsPage() {
             </div>
             <div className="grid grid-cols-3 gap-2 rounded-lg border border-[#E5EAF0] bg-[#F8FAFC] p-3">
               <div>
-                <span className="text-[#7B8494] block">Current Stock</span>
+                <span className="text-[#7B8494] block">Available Batch Stock</span>
                 <span className="font-bold">
-                  {viewingProduct.stock} {viewingProduct.unit}
+                  {intelligence.byProductId.get(viewingProduct.id)?.availableBatchStock ??
+                    viewingProduct.stock}{' '}
+                  {viewingProduct.unit}
                 </span>
               </div>
               <div>
@@ -487,6 +839,7 @@ export function ProductsPage() {
               />
               <div className="text-xs font-semibold text-[#202B3C]">
                 {formatCurrency(barcodeProduct.sellingPrice)} / {barcodeProduct.unit}
+                {barcodeProduct.mrp !== undefined && ` (MRP ${formatCurrency(barcodeProduct.mrp)})`}
               </div>
             </div>
             <div>
@@ -508,13 +861,13 @@ export function ProductsPage() {
       <ConfirmDialog
         open={Boolean(deletingProduct)}
         onOpenChange={(o) => !o && setDeletingProduct(null)}
-        title="Delete Product?"
-        message={`Are you sure you want to delete "${deletingProduct?.name}" and its associated batches? This action cannot be undone.`}
-        confirmLabel="Delete Product"
+        title="Move Product to Deleted Items?"
+        message={`"${deletingProduct?.name}" will be soft-deleted and hidden from active POS sales. All batches, historical sales, and purchase records remain intact, and you can restore this item anytime from Deleted Items.`}
+        confirmLabel="Move to Deleted Items"
         onConfirm={async () => {
           if (!deletingProduct) return
           await deleteProduct(deletingProduct.id)
-          toast.success(`Deleted "${deletingProduct.name}"`)
+          toast.success(`Moved "${deletingProduct.name}" to Deleted Items`)
           setDeletingProduct(null)
         }}
       />

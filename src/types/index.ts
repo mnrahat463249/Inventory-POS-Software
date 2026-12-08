@@ -1,4 +1,6 @@
-export type ProductStatus = 'active' | 'inactive' | 'discontinued'
+export type ProductStatus = 'active' | 'inactive' | 'discontinued' | 'deleted'
+
+export type ProductClassification = 'pharmacy' | 'non_pharmacy'
 
 export type PaymentMethod =
   | 'cash'
@@ -96,19 +98,23 @@ export interface Product {
   description: string
   purchasePrice: number
   sellingPrice: number
+  mrp?: number
   wholesalePrice: number
   unit: string
   stock: number
   minStock: number
+  maxStock?: number
   batchNumber: string
   shelfLocation?: string
   manufacturingDate: string
   expiryDate: string
   prescriptionRequired: boolean
+  productType?: ProductClassification
   isService?: boolean
   vatRate: number
   imageUrl: string
   status: ProductStatus
+  deletedAt?: string
   createdAt: string
   updatedAt: string
 }
@@ -528,6 +534,7 @@ export interface AppSettings {
   }
   inventory: {
     lowStockThreshold: number
+    overstockMultiplier?: number
     expiryAlertDays: number
     enableFefo: boolean
     blockExpiredSales: boolean

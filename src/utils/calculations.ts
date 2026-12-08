@@ -1,10 +1,11 @@
-import { format, startOfMonth, subMonths } from 'date-fns'
-import { isExpiredDate, isExpiringSoonDate } from './date'
+import { differenceInDays, format, startOfDay, startOfMonth, subDays, subMonths } from 'date-fns'
+import { isExpiredDate, isExpiringSoonDate, parseDateSafe } from './date'
 import type {
   Batch,
   BatchAllocation,
   Expense,
   Product,
+  ProductClassification,
   ReturnRecord,
   Sale,
   SaleItem,
@@ -188,7 +189,8 @@ export interface ReturnLineBreakdown {
 export function calculateReturnLineBreakdown(
   sale: Pick<Sale, 'subtotal' | 'discountAmount' | 'vatRate'>,
   saleItem: Pick<SaleItem, 'quantity' | 'unitPrice' | 'discountAmount' | 'vatRate'>,
-  returnQuantity: number
+  returnQuantity: number,
+  allSaleItems?: Pick<SaleItem, 'discountAmount'>[]
 ): ReturnLineBreakdown {
   const qty = Math.max(0, returnQuantity)
   if (qty <= 0 || saleItem.quantity <= 0) {
@@ -209,9 +211,16 @@ export function calculateReturnLineBreakdown(
   )
   const afterItemDiscount = roundBdt(Math.max(0, grossLineAmount - itemDiscountProrated))
 
-  // Invoice-level discount is the portion of sale.discountAmount not already accounted for by item discounts
+  // Separate invoice-level discount from item-level discounts so item discounts are never double-prorated
+  const totalItemDiscounts = roundBdt(
+    allSaleItems
+      ? allSaleItems.reduce((sum, i) => sum + Math.max(0, i.discountAmount || 0), 0)
+      : Math.max(0, saleItem.discountAmount || 0)
+  )
+  const invoiceLevelDiscount = roundBdt(Math.max(0, (sale.discountAmount || 0) - totalItemDiscounts))
+  const saleAfterItemDiscounts = roundBdt(Math.max(0, sale.subtotal - totalItemDiscounts))
   const invoiceDiscountRatio =
-    sale.subtotal > 0 ? Math.min(1, Math.max(0, (sale.discountAmount || 0) / sale.subtotal)) : 0
+    saleAfterItemDiscounts > 0 ? Math.min(1, invoiceLevelDiscount / saleAfterItemDiscounts) : 0
   const invoiceDiscountProrated = roundBdt(afterItemDiscount * invoiceDiscountRatio)
   const totalDiscountProrated = roundBdt(itemDiscountProrated + invoiceDiscountProrated)
 
@@ -634,5 +643,288 @@ export function calculateMonthlyFinancialSeries(params: {
   }
 
   return points
+}
+
+/* ============================================================================
+ * STEP 3 — PRODUCT MANAGEMENT VALIDATION & INTELLIGENCE
+ * ========================================================================== */
+
+/** Backward-compatible check for soft-deleted products. */
+export function isProductDeleted(product: Pick<Product, 'status' | 'deletedAt'>): boolean {
+  return Boolean(product.deletedAt) || product.status === 'deleted'
+}
+
+/** Backward-compatible Pharmacy / None-Pharmacy classification (defaults existing records to 'pharmacy'). */
+export function getEffectiveProductType(
+  product: Pick<Product, 'productType'>
+): ProductClassification {
+  return product.productType === 'non_pharmacy' ? 'non_pharmacy' : 'pharmacy'
+}
+
+export interface ProductUniquenessResult {
+  valid: boolean
+  field?: 'sku' | 'barcode'
+  error?: string
+}
+
+/**
+ * Validates SKU uniqueness and non-empty Barcode uniqueness across existing products
+ * (case-insensitive, trimmed), supporting both create and edit (`excludeProductId`).
+ */
+export function validateProductUniqueness(params: {
+  sku: string
+  barcode?: string
+  existingProducts: Pick<Product, 'id' | 'name' | 'sku' | 'barcode' | 'status' | 'deletedAt'>[]
+  excludeProductId?: string
+}): ProductUniquenessResult {
+  const normalizedSku = params.sku.trim().toLowerCase()
+  const normalizedBarcode = (params.barcode || '').trim().toLowerCase()
+
+  if (!normalizedSku) {
+    return { valid: false, field: 'sku', error: 'SKU is required.' }
+  }
+
+  for (const existing of params.existingProducts) {
+    if (params.excludeProductId && existing.id === params.excludeProductId) continue
+
+    if ((existing.sku || '').trim().toLowerCase() === normalizedSku) {
+      const deletedNote = isProductDeleted(existing) ? ' (currently in Deleted Items — restore it instead)' : ''
+      return {
+        valid: false,
+        field: 'sku',
+        error: `Duplicate SKU "${params.sku.trim()}" already belongs to "${existing.name}"${deletedNote}.`,
+      }
+    }
+
+    if (normalizedBarcode && (existing.barcode || '').trim().toLowerCase() === normalizedBarcode) {
+      const deletedNote = isProductDeleted(existing) ? ' (currently in Deleted Items — restore it instead)' : ''
+      return {
+        valid: false,
+        field: 'barcode',
+        error: `Duplicate barcode "${params.barcode?.trim()}" already belongs to "${existing.name}"${deletedNote}.`,
+      }
+    }
+  }
+
+  return { valid: true }
+}
+
+/**
+ * Computes actual available sellable batch stock for a product (active, non-expired, non-damaged batches).
+ */
+export function getProductAvailableBatchStock(productId: string, batches: Batch[]): number {
+  let total = 0
+  for (const b of batches) {
+    if (b.productId !== productId || b.quantity <= 0) continue
+    if (b.status !== 'active' || isExpiredDate(b.expiryDate)) continue
+    total += b.quantity
+  }
+  return total
+}
+
+export interface ProductIntelligenceItem {
+  productId: string
+  productType: ProductClassification
+  isDeleted: boolean
+  availableBatchStock: number
+  ageDays: number
+  netUnitsSold30d: number
+  netUnitsSold60d: number
+  netUnitsSold90d: number
+  netRevenue30d: number
+  lastSoldAt?: string
+  slowMoving30: boolean
+  slowMoving60: boolean
+  slowMoving90: boolean
+  isRunning: boolean
+  overstockThreshold: number
+  isOverstock: boolean
+  overstockExcessUnits: number
+}
+
+export interface ProductIntelligenceSummary {
+  byProductId: Map<string, ProductIntelligenceItem>
+  activeCount: number
+  deletedCount: number
+  pharmacyCount: number
+  nonPharmacyCount: number
+  runningCount: number
+  slowMoving30Count: number
+  slowMoving60Count: number
+  slowMoving90Count: number
+  overstockCount: number
+}
+
+/**
+ * Computes real-time Product Intelligence (Slow-Moving 30/60/90d, Overstock from batch stock,
+ * Running products from real net sales, and Pharmacy / None-Pharmacy counts).
+ *
+ * Rules:
+ * - Excludes cancelled sales and subtracts returned quantities (`quantity - returnedQuantity`).
+ * - Newly created products (age < N days) are NEVER flagged as N-day slow-moving dead stock.
+ * - Overstock uses actual available batch stock (active, non-expired, non-damaged) against
+ *   `product.maxStock` (when > 0) or `Math.max(1, product.minStock) * overstockMultiplier`.
+ */
+export function calculateProductIntelligence(params: {
+  products: Product[]
+  batches: Batch[]
+  sales: Sale[]
+  saleItems: SaleItem[]
+  overstockMultiplier?: number
+  referenceDate?: Date
+}): ProductIntelligenceSummary {
+  const { products, batches, sales, saleItems } = params
+  const multiplier = Math.max(1, Number(params.overstockMultiplier) || 3)
+  const refDate = startOfDay(params.referenceDate ?? new Date())
+  const cutoff30 = format(subDays(refDate, 30), 'yyyy-MM-dd')
+  const cutoff60 = format(subDays(refDate, 60), 'yyyy-MM-dd')
+  const cutoff90 = format(subDays(refDate, 90), 'yyyy-MM-dd')
+
+  // Map valid (non-cancelled) sales by id
+  const validSaleMap = new Map<string, Sale>()
+  for (const s of sales) {
+    if (s.status !== 'cancelled') validSaleMap.set(s.id, s)
+  }
+
+  // Aggregate available batch stock and earliest batch creation date per product
+  const batchStockMap = new Map<string, number>()
+  const earliestDateMap = new Map<string, Date>()
+  for (const b of batches) {
+    if (b.quantity > 0 && b.status === 'active' && !isExpiredDate(b.expiryDate)) {
+      batchStockMap.set(b.productId, (batchStockMap.get(b.productId) ?? 0) + b.quantity)
+    }
+    const bd = parseDateSafe(b.createdAt)
+    if (bd) {
+      const prev = earliestDateMap.get(b.productId)
+      if (!prev || bd < prev) earliestDateMap.set(b.productId, bd)
+    }
+  }
+
+  // Aggregate net sales velocity per product (excluding cancelled sales and subtracting returns)
+  const sold30 = new Map<string, number>()
+  const sold60 = new Map<string, number>()
+  const sold90 = new Map<string, number>()
+  const rev30 = new Map<string, number>()
+  const lastSoldMap = new Map<string, string>()
+
+  for (const item of saleItems) {
+    const sale = validSaleMap.get(item.saleId)
+    if (!sale) continue
+    const netQty = Math.max(0, item.quantity - (item.returnedQuantity || 0))
+    if (netQty <= 0) continue
+
+    const saleDay = sale.createdAt.slice(0, 10)
+    const prevLast = lastSoldMap.get(item.productId)
+    if (!prevLast || sale.createdAt > prevLast) {
+      lastSoldMap.set(item.productId, sale.createdAt)
+    }
+
+    if (saleDay >= cutoff90) {
+      sold90.set(item.productId, (sold90.get(item.productId) ?? 0) + netQty)
+    }
+    if (saleDay >= cutoff60) {
+      sold60.set(item.productId, (sold60.get(item.productId) ?? 0) + netQty)
+    }
+    if (saleDay >= cutoff30) {
+      sold30.set(item.productId, (sold30.get(item.productId) ?? 0) + netQty)
+      const discPerUnit = item.quantity > 0 ? (item.discountAmount || 0) / item.quantity : 0
+      const netLineRev = roundBdt(Math.max(0, netQty * (item.unitPrice - discPerUnit)))
+      rev30.set(item.productId, roundBdt((rev30.get(item.productId) ?? 0) + netLineRev))
+    }
+  }
+
+  const byProductId = new Map<string, ProductIntelligenceItem>()
+  let activeCount = 0
+  let deletedCount = 0
+  let pharmacyCount = 0
+  let nonPharmacyCount = 0
+  let runningCount = 0
+  let slowMoving30Count = 0
+  let slowMoving60Count = 0
+  let slowMoving90Count = 0
+  let overstockCount = 0
+
+  for (const p of products) {
+    const deleted = isProductDeleted(p)
+    const productType = getEffectiveProductType(p)
+    const availableBatchStock = p.isService ? 0 : (batchStockMap.get(p.id) ?? 0)
+
+    const prodCreated = parseDateSafe(p.createdAt)
+    const earliestBatch = earliestDateMap.get(p.id)
+    const originDate =
+      prodCreated && earliestBatch
+        ? prodCreated < earliestBatch
+          ? prodCreated
+          : earliestBatch
+        : prodCreated ?? earliestBatch ?? refDate
+    const ageDays = Math.max(0, differenceInDays(refDate, startOfDay(originDate)))
+
+    const netUnitsSold30d = sold30.get(p.id) ?? 0
+    const netUnitsSold60d = sold60.get(p.id) ?? 0
+    const netUnitsSold90d = sold90.get(p.id) ?? 0
+    const netRevenue30d = rev30.get(p.id) ?? 0
+    const lastSoldAt = lastSoldMap.get(p.id)
+
+    const eligiblePhysical = !deleted && !p.isService && p.status === 'active'
+    const slowMoving30 = eligiblePhysical && availableBatchStock > 0 && ageDays >= 30 && netUnitsSold30d === 0
+    const slowMoving60 = eligiblePhysical && availableBatchStock > 0 && ageDays >= 60 && netUnitsSold60d === 0
+    const slowMoving90 = eligiblePhysical && availableBatchStock > 0 && ageDays >= 90 && netUnitsSold90d === 0
+
+    const isRunning = !deleted && netUnitsSold30d > 0
+
+    const overstockThreshold =
+      p.maxStock && p.maxStock > 0
+        ? p.maxStock
+        : Math.max(1, p.minStock || 0) * multiplier
+    const isOverstock =
+      eligiblePhysical && overstockThreshold > 0 && availableBatchStock > overstockThreshold
+    const overstockExcessUnits = isOverstock ? availableBatchStock - overstockThreshold : 0
+
+    if (deleted) {
+      deletedCount++
+    } else {
+      if (p.status === 'active') activeCount++
+      if (productType === 'pharmacy') pharmacyCount++
+      else nonPharmacyCount++
+      if (isRunning) runningCount++
+      if (slowMoving30) slowMoving30Count++
+      if (slowMoving60) slowMoving60Count++
+      if (slowMoving90) slowMoving90Count++
+      if (isOverstock) overstockCount++
+    }
+
+    byProductId.set(p.id, {
+      productId: p.id,
+      productType,
+      isDeleted: deleted,
+      availableBatchStock,
+      ageDays,
+      netUnitsSold30d,
+      netUnitsSold60d,
+      netUnitsSold90d,
+      netRevenue30d,
+      lastSoldAt,
+      slowMoving30,
+      slowMoving60,
+      slowMoving90,
+      isRunning,
+      overstockThreshold,
+      isOverstock,
+      overstockExcessUnits,
+    })
+  }
+
+  return {
+    byProductId,
+    activeCount,
+    deletedCount,
+    pharmacyCount,
+    nonPharmacyCount,
+    runningCount,
+    slowMoving30Count,
+    slowMoving60Count,
+    slowMoving90Count,
+    overstockCount,
+  }
 }
 
