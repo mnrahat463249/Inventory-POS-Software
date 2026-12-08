@@ -25,6 +25,7 @@ import {
 import { DataTable } from '@/components/common/DataTable'
 import { useBatches, useProducts, useSettings, useStockMovements } from '@/hooks/useData'
 import { recordStockAdjustment } from '@/services/pharmacyService'
+import { calculateBatchInventoryValuation, isProductDeleted } from '@/utils/calculations'
 import { formatCurrency } from '@/utils/currency'
 import { formatDate, formatDateTime, isExpiredDate, isExpiringSoonDate } from '@/utils/date'
 import { exportToCsv } from '@/utils/export'
@@ -52,30 +53,35 @@ export function InventoryPage() {
   const [adjReason, setAdjReason] = useState('')
   const [saving, setSaving] = useState(false)
 
-  const physicalProducts = useMemo(() => products.filter((p) => !p.isService), [products])
+  const physicalProducts = useMemo(
+    () => products.filter((p) => !p.isService && !isProductDeleted(p)),
+    [products]
+  )
 
   const metrics = useMemo(() => {
-    const totalUnits = physicalProducts.reduce((s, p) => s + p.stock, 0)
-    const costValue = physicalProducts.reduce((s, p) => s + p.stock * p.purchasePrice, 0)
-    const retailValue = physicalProducts.reduce((s, p) => s + p.stock * p.sellingPrice, 0)
+    const valuation = calculateBatchInventoryValuation(batches, products, expiryAlertDays)
     const lowStock = physicalProducts.filter((p) => p.stock > 0 && p.stock <= p.minStock)
     const outOfStock = physicalProducts.filter((p) => p.stock <= 0)
     const expiredBatches = batches.filter(
       (b) => b.quantity > 0 && (isExpiredDate(b.expiryDate) || b.status === 'expired')
     )
     const expiringSoonBatches = batches.filter(
-      (b) => b.quantity > 0 && !isExpiredDate(b.expiryDate) && isExpiringSoonDate(b.expiryDate, expiryAlertDays)
+      (b) =>
+        b.quantity > 0 &&
+        b.status === 'active' &&
+        !isExpiredDate(b.expiryDate) &&
+        isExpiringSoonDate(b.expiryDate, expiryAlertDays)
     )
     return {
-      totalUnits,
-      costValue,
-      retailValue,
+      totalUnits: valuation.sellableUnits,
+      costValue: valuation.sellableCostValue,
+      retailValue: valuation.sellableRetailValue,
       lowStock,
       outOfStock,
       expiredBatches,
       expiringSoonBatches,
     }
-  }, [physicalProducts, batches, expiryAlertDays])
+  }, [physicalProducts, products, batches, expiryAlertDays])
 
   const selectedProductBatches = useMemo(
     () => batches.filter((b) => b.productId === adjProductId && b.quantity > 0),

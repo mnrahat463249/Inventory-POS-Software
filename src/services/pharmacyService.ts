@@ -1,9 +1,11 @@
 import { db, repositories } from '@/repositories'
 import {
+  allocateFefoBatches,
   calculateReturnLineBreakdown,
   calculateSaleTotals,
   calculateWeightedBatchUnitCost,
   computeMultiBatchRestockPlan,
+  findMatchingBatch,
   isProductDeleted,
   roundBdt,
   validateProductUniqueness,
@@ -259,6 +261,7 @@ export async function createProduct(
     productId: product.id,
     productName: product.name,
     sku: product.sku,
+    manufacturer: product.manufacturer,
     batchNumber: product.batchNumber,
     shelfLocation: product.shelfLocation,
     manufacturingDate: product.manufacturingDate,
@@ -267,6 +270,7 @@ export async function createProduct(
     initialQuantity: product.stock,
     purchasePrice: product.purchasePrice,
     sellingPrice: product.sellingPrice,
+    mrp: product.mrp,
     status: isExpiredDate(product.expiryDate)
       ? 'expired'
       : product.stock > 0
@@ -482,77 +486,145 @@ export async function recordStockAdjustment(params: {
   expiryDate?: string
   shelfLocation?: string
   type: StockMovementType
-  quantity: number // always positive magnitude entered by user
+  quantity: number // positive magnitude (or exact counted quantity when physicalCount is provided)
+  physicalCount?: number // optional exact physical count for 'adjustment' on a specific batch
   unitCost?: number
+  sellingPrice?: number
+  mrp?: number
   reason: string
 }): Promise<void> {
   const product = await repositories.products.getById(params.productId)
   if (!product) throw new Error('Product not found.')
   if (product.isService) throw new Error('Services do not hold physical inventory.')
-  if (params.quantity <= 0) throw new Error('Quantity must be greater than zero.')
 
   const actor = await getActiveActor()
   const now = new Date().toISOString()
 
-  const isInbound =
+  let targetBatch: Batch | undefined
+  if (params.batchId) {
+    targetBatch = await repositories.batches.getById(params.batchId)
+    if (!targetBatch) throw new Error('Selected batch not found.')
+    if (targetBatch.productId !== product.id) {
+      throw new Error('Selected batch does not belong to this product.')
+    }
+  }
+
+  let isInbound =
     params.type === 'stock_in' ||
     params.type === 'opening' ||
     params.type === 'purchase' ||
     params.type === 'sale_return'
+  let magnitude = params.quantity
 
-  const delta = isInbound ? params.quantity : -params.quantity
+  // Support exact Physical Stock Correction on a selected batch
+  if (params.type === 'adjustment' && typeof params.physicalCount === 'number') {
+    if (!targetBatch) {
+      throw new Error('Select a specific batch for physical stock correction.')
+    }
+    if (!Number.isInteger(params.physicalCount) || params.physicalCount < 0) {
+      throw new Error('Physical count must be a non-negative whole number.')
+    }
+    const diff = params.physicalCount - targetBatch.quantity
+    if (diff === 0) {
+      throw new Error('Physical count matches current batch quantity; no adjustment needed.')
+    }
+    isInbound = diff > 0
+    magnitude = Math.abs(diff)
+  }
+
+  if (!Number.isFinite(magnitude) || magnitude <= 0) {
+    throw new Error('Quantity must be greater than zero.')
+  }
+
+  const delta = isInbound ? magnitude : -magnitude
   const previousStock = product.stock
 
-  if (!isInbound && product.stock + delta < 0) {
+  if (!isInbound && !targetBatch && product.stock + delta < 0) {
     throw new Error(
-      `Insufficient stock for ${product.name}. Available: ${product.stock}, requested removal: ${params.quantity}. Negative stock is not allowed.`
+      `Insufficient stock for ${product.name}. Available: ${product.stock}, requested removal: ${magnitude}. Negative stock is not allowed.`
     )
   }
 
-  let targetBatch: Batch | undefined
-  if (params.batchId) {
-    targetBatch = await repositories.batches.getById(params.batchId)
-  }
+  const effectiveUnitCost =
+    params.unitCost !== undefined && params.unitCost >= 0
+      ? roundBdt(params.unitCost)
+      : (targetBatch?.purchasePrice ?? product.purchasePrice)
 
   if (isInbound) {
     if (targetBatch) {
+      if (isExpiredDate(targetBatch.expiryDate) || targetBatch.status === 'expired') {
+        throw new Error(
+          `Batch ${targetBatch.batchNumber} is expired and cannot be restored as sellable stock without an authorized workflow.`
+        )
+      }
+      if (targetBatch.status === 'damaged') {
+        throw new Error(
+          `Batch ${targetBatch.batchNumber} is marked damaged. Add a new active batch instead.`
+        )
+      }
       await db.batches.update(targetBatch.id, {
-        quantity: targetBatch.quantity + params.quantity,
-        status: isExpiredDate(targetBatch.expiryDate) ? 'expired' : 'active',
+        quantity: targetBatch.quantity + magnitude,
+        status: 'active',
         updatedAt: now,
       })
     } else {
-      const batchNo = params.batchNumber?.trim() || `${product.sku.slice(0, 3)}-${Date.now().toString().slice(-4)}`
+      const batchNo =
+        params.batchNumber?.trim() || `${product.sku.slice(0, 3)}-${Date.now().toString().slice(-4)}`
       const expDate = params.expiryDate || product.expiryDate
       const mfgDate = params.manufacturingDate || product.manufacturingDate
-      targetBatch = {
-        id: uid('batch'),
-        productId: product.id,
-        productName: product.name,
-        sku: product.sku,
+      const existingBatches = await db.batches.where('productId').equals(product.id).toArray()
+      const matched = findMatchingBatch(existingBatches, {
         batchNumber: batchNo,
-        shelfLocation: params.shelfLocation || product.shelfLocation,
-        manufacturingDate: mfgDate,
         expiryDate: expDate,
-        quantity: params.quantity,
-        initialQuantity: params.quantity,
-        purchasePrice: params.unitCost ?? product.purchasePrice,
-        sellingPrice: product.sellingPrice,
-        status: isExpiredDate(expDate) ? 'expired' : 'active',
-        createdAt: now,
-        updatedAt: now,
+        unitCost: effectiveUnitCost,
+      })
+
+      if (matched) {
+        targetBatch = matched
+        await db.batches.update(matched.id, {
+          quantity: matched.quantity + magnitude,
+          initialQuantity: matched.initialQuantity + magnitude,
+          status: isExpiredDate(matched.expiryDate) ? 'expired' : 'active',
+          updatedAt: now,
+        })
+      } else {
+        targetBatch = {
+          id: uid('batch'),
+          productId: product.id,
+          productName: product.name,
+          sku: product.sku,
+          manufacturer: product.manufacturer,
+          batchNumber: batchNo,
+          shelfLocation: params.shelfLocation || product.shelfLocation,
+          manufacturingDate: mfgDate,
+          expiryDate: expDate,
+          quantity: magnitude,
+          initialQuantity: magnitude,
+          purchasePrice: effectiveUnitCost,
+          sellingPrice:
+            params.sellingPrice !== undefined && params.sellingPrice >= 0
+              ? roundBdt(params.sellingPrice)
+              : product.sellingPrice,
+          mrp:
+            params.mrp !== undefined && params.mrp >= 0
+              ? roundBdt(params.mrp)
+              : product.mrp,
+          status: isExpiredDate(expDate) ? 'expired' : 'active',
+          createdAt: now,
+          updatedAt: now,
+        }
+        await db.batches.add(targetBatch)
       }
-      await db.batches.add(targetBatch)
     }
   } else {
-    // Outbound: deduct from specific batch or FEFO active batches
+    // Outbound: deduct from specific batch or FEFO active batches (strict negative-stock prevention)
     if (targetBatch) {
-      if (targetBatch.quantity < params.quantity) {
+      if (targetBatch.quantity < magnitude) {
         throw new Error(
-          `Batch ${targetBatch.batchNumber} only has ${targetBatch.quantity} units available.`
+          `Batch ${targetBatch.batchNumber} only has ${targetBatch.quantity} units available. Negative batch stock is not allowed.`
         )
       }
-      const nextQty = targetBatch.quantity - params.quantity
+      const nextQty = targetBatch.quantity - magnitude
       await db.batches.update(targetBatch.id, {
         quantity: nextQty,
         status:
@@ -567,10 +639,17 @@ export async function recordStockAdjustment(params: {
       })
     } else {
       const batches = (await db.batches.where('productId').equals(product.id).toArray())
-        .filter((b) => b.quantity > 0)
+        .filter((b) => b.quantity > 0 && b.status !== 'damaged')
         .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate))
 
-      let remaining = params.quantity
+      const totalBatchAvail = batches.reduce((s, b) => s + b.quantity, 0)
+      if (totalBatchAvail < magnitude) {
+        throw new Error(
+          `Not enough batch quantity for ${product.name}. Available: ${totalBatchAvail}, requested: ${magnitude}.`
+        )
+      }
+
+      let remaining = magnitude
       for (const b of batches) {
         if (remaining <= 0) break
         const take = Math.min(b.quantity, remaining)
@@ -583,15 +662,13 @@ export async function recordStockAdjustment(params: {
         if (!targetBatch) targetBatch = b
         remaining -= take
       }
-      if (remaining > 0) {
-        throw new Error(`Not enough batch quantity to deduct ${params.quantity} units.`)
-      }
     }
   }
 
   await syncProductFromBatches(product.id)
   const updatedProduct = await repositories.products.getById(product.id)
 
+  const movementUnitCost = targetBatch?.purchasePrice ?? effectiveUnitCost
   await db.stockMovements.add({
     id: uid('mov'),
     productId: product.id,
@@ -603,8 +680,8 @@ export async function recordStockAdjustment(params: {
     quantityChange: delta,
     previousStock,
     newStock: updatedProduct?.stock ?? Math.max(0, previousStock + delta),
-    unitCost: params.unitCost ?? product.purchasePrice,
-    totalValue: roundMoney(params.quantity * (params.unitCost ?? product.purchasePrice)),
+    unitCost: movementUnitCost,
+    totalValue: roundBdt(magnitude * movementUnitCost),
     referenceType: 'adjustment',
     referenceNo: params.type.toUpperCase(),
     reason: params.reason,
@@ -615,14 +692,53 @@ export async function recordStockAdjustment(params: {
   await logActivity(
     'Inventory',
     `Stock ${params.type.replace('_', ' ')}`,
-    `${product.name}: ${delta > 0 ? '+' : ''}${delta} ${product.unit} (${params.reason})`
+    `${product.name}${targetBatch ? ` [Batch ${targetBatch.batchNumber}]` : ''}: ${delta > 0 ? '+' : ''}${delta} ${product.unit} (${params.reason})`
   )
   await refreshSystemNotifications()
 }
 
 /**
- * Computes FEFO batch allocation for a product without mutating state.
- * Blocks expired products/batches when blockExpired is enabled.
+ * Updates a batch's operational status (e.g., Active <-> Inactive, Quarantine Damaged/Expired)
+ * while strictly blocking expired batches from being restored to active sellable status.
+ */
+export async function updateBatchStatus(
+  batchId: string,
+  nextStatus: Batch['status'],
+  reason?: string
+): Promise<Batch> {
+  const batch = await repositories.batches.getById(batchId)
+  if (!batch) throw new Error('Batch not found.')
+
+  if (
+    nextStatus === 'active' &&
+    (isExpiredDate(batch.expiryDate) || batch.status === 'expired')
+  ) {
+    throw new Error(
+      `Batch ${batch.batchNumber} is expired and cannot be restored as active sellable stock.`
+    )
+  }
+  if (nextStatus === 'active' && batch.quantity <= 0) {
+    throw new Error(`Batch ${batch.batchNumber} has 0 remaining quantity and cannot be activated.`)
+  }
+
+  const now = new Date().toISOString()
+  await db.batches.update(batch.id, {
+    status: nextStatus,
+    updatedAt: now,
+  })
+  await syncProductFromBatches(batch.productId)
+  await logActivity(
+    'Inventory',
+    'Batch Status Updated',
+    `Batch ${batch.batchNumber} (${batch.productName}) status changed ${batch.status} → ${nextStatus}${reason ? `: ${reason}` : ''}`
+  )
+  await refreshSystemNotifications()
+  return (await repositories.batches.getById(batch.id)) ?? { ...batch, status: nextStatus }
+}
+
+/**
+ * Computes strict FEFO batch allocation for a product without mutating state.
+ * Excludes expired, damaged, inactive, and depleted batches; preserves actual batch purchase costs.
  */
 export async function computeFefoAllocation(
   productId: string,
@@ -652,48 +768,12 @@ export async function computeFefoAllocation(
   }
 
   const allBatches = await db.batches.where('productId').equals(productId).toArray()
-  const eligible = allBatches
-    .filter((b) => {
-      if (b.quantity <= 0) return false
-      if (b.status === 'damaged') return false
-      if (blockExpired && (isExpiredDate(b.expiryDate) || b.status === 'expired')) return false
-      return true
-    })
-    .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate)) // FEFO: First Expired, First Out
-
-  const availableSellable = eligible.reduce((sum, b) => sum + b.quantity, 0)
-  if (availableSellable < requestedQty) {
-    const expiredStock = allBatches
-      .filter((b) => b.quantity > 0 && (isExpiredDate(b.expiryDate) || b.status === 'expired'))
-      .reduce((sum, b) => sum + b.quantity, 0)
-    if (availableSellable === 0 && expiredStock > 0) {
-      throw new Error(
-        `"${product.name}" cannot be sold because all remaining batches (${expiredStock} units) are expired.`
-      )
-    }
-    throw new Error(
-      `Insufficient non-expired stock for "${product.name}". Available: ${availableSellable}, Requested: ${requestedQty}.`
-    )
-  }
-
-  const allocations: BatchAllocation[] = []
-  let remaining = requestedQty
-  for (const batch of eligible) {
-    if (remaining <= 0) break
-    const take = Math.min(batch.quantity, remaining)
-    allocations.push({
-      batchId: batch.id,
-      batchNumber: batch.batchNumber,
-      expiryDate: batch.expiryDate,
-      quantity: take,
-      purchasePrice: batch.purchasePrice,
-      sellingPrice: batch.sellingPrice,
-      returnedQuantity: 0,
-    })
-    remaining -= take
-  }
-
-  return { allocations, availableSellable }
+  return allocateFefoBatches({
+    productName: product.name,
+    batches: allBatches,
+    requestedQty,
+    blockExpired,
+  })
 }
 
 function parseTrailingSequence(code: string): number {
@@ -1401,12 +1481,11 @@ export async function receivePurchaseStock(purchaseId: string): Promise<void> {
         // Match existing batch ONLY when product + batchNumber + expiryDate AND unitCost all match;
         // never overwrite historical batch purchasePrice with a newer cost.
         const existingBatches = await db.batches.where('productId').equals(product.id).toArray()
-        const matchingBatch = existingBatches.find(
-          (b) =>
-            b.batchNumber === item.batchNumber &&
-            b.expiryDate === item.expiryDate &&
-            Math.abs(b.purchasePrice - item.unitCost) < 0.005
-        )
+        const matchingBatch = findMatchingBatch(existingBatches, {
+          batchNumber: item.batchNumber,
+          expiryDate: item.expiryDate,
+          unitCost: item.unitCost,
+        })
 
         let batchId: string
         if (matchingBatch) {
@@ -1425,6 +1504,7 @@ export async function receivePurchaseStock(purchaseId: string): Promise<void> {
             productId: product.id,
             productName: product.name,
             sku: product.sku,
+            manufacturer: product.manufacturer,
             batchNumber: item.batchNumber,
             shelfLocation: product.shelfLocation,
             manufacturingDate: item.manufacturingDate,
@@ -1433,8 +1513,11 @@ export async function receivePurchaseStock(purchaseId: string): Promise<void> {
             initialQuantity: item.quantity,
             purchasePrice: item.unitCost,
             sellingPrice: item.sellingPrice,
+            mrp: product.mrp,
             supplierId: purchase.supplierId,
+            supplierName: purchase.supplierName,
             purchaseId: purchase.id,
+            purchaseNumber: purchase.purchaseNumber,
             status: isExpiredDate(item.expiryDate) ? 'expired' : 'active',
             createdAt: now,
             updatedAt: now,

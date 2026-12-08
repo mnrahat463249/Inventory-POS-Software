@@ -928,3 +928,250 @@ export function calculateProductIntelligence(params: {
   }
 }
 
+/* ============================================================================
+ * STEP 4 — STRICT FEFO ALLOCATION, DUPLICATE BATCH MATCHING & EXPIRY ANALYTICS
+ * ========================================================================== */
+
+export type ExpiryBucket = 'expired' | 'expiring_30' | 'expiring_60' | 'expiring_90' | 'healthy'
+
+/**
+ * Computes exact days until a batch's expiry relative to `referenceDate` (default: today).
+ * Returns negative values when already expired, 0 when expiring today, positive for future days.
+ */
+export function getDaysUntilExpiryAt(expiryDate: string, referenceDate: Date = new Date()): number | null {
+  const parsed = parseDateSafe(expiryDate)
+  if (!parsed) return null
+  return differenceInDays(startOfDay(parsed), startOfDay(referenceDate))
+}
+
+/**
+ * Classifies a batch into an exact expiry bucket using deterministic boundary rules:
+ * - expired: days < 0 or batch.status === 'expired'
+ * - expiring_30: 0 <= days <= 30
+ * - expiring_60: 31 <= days <= 60
+ * - expiring_90: 61 <= days <= 90
+ * - healthy: days > 90
+ */
+export function classifyBatchExpiry(
+  batch: Pick<Batch, 'expiryDate' | 'status'>,
+  referenceDate: Date = new Date()
+): ExpiryBucket {
+  const days = getDaysUntilExpiryAt(batch.expiryDate, referenceDate)
+  if (batch.status === 'expired' || (days !== null && days < 0)) return 'expired'
+  if (days === null) return 'healthy'
+  if (days <= 30) return 'expiring_30'
+  if (days <= 60) return 'expiring_60'
+  if (days <= 90) return 'expiring_90'
+  return 'healthy'
+}
+
+/**
+ * Strict duplicate-batch identity match:
+ * Matches an existing batch ONLY when productId (implicit from list), batchNumber (trimmed, case-insensitive),
+ * expiryDate, AND purchasePrice (within 0.005 BDT) all match, and the batch is not damaged/expired.
+ */
+export function findMatchingBatch(
+  existingBatches: Batch[],
+  candidate: { batchNumber: string; expiryDate: string; unitCost: number }
+): Batch | undefined {
+  const normNo = candidate.batchNumber.trim().toLowerCase()
+  const normExp = candidate.expiryDate.trim()
+  return existingBatches.find(
+    (b) =>
+      b.status !== 'damaged' &&
+      b.status !== 'expired' &&
+      b.batchNumber.trim().toLowerCase() === normNo &&
+      b.expiryDate.trim() === normExp &&
+      Math.abs(b.purchasePrice - candidate.unitCost) < 0.005
+  )
+}
+
+export interface FefoAllocationResult {
+  allocations: BatchAllocation[]
+  availableSellable: number
+}
+
+/**
+ * Pure strict First-Expiry, First-Out (FEFO) batch allocator.
+ * - Strictly requires `batch.status === 'active'` and `batch.quantity > 0`.
+ * - Strictly excludes expired, damaged, inactive, and depleted batches.
+ * - Sorts eligible batches by earliest `expiryDate` ascending (tie-break by `createdAt`, then `batchNumber`).
+ * - Preserves actual batch `purchasePrice` and `sellingPrice` on every allocation.
+ * - Throws a clear error if insufficient eligible stock exists (never allows negative quantities).
+ */
+export function allocateFefoBatches(params: {
+  productName: string
+  batches: Batch[]
+  requestedQty: number
+  blockExpired?: boolean
+  referenceDate?: Date
+}): FefoAllocationResult {
+  const { productName, batches, requestedQty } = params
+  const blockExpired = params.blockExpired ?? true
+  const refDate = params.referenceDate ?? new Date()
+
+  if (!Number.isFinite(requestedQty) || requestedQty <= 0) {
+    throw new Error(`Requested quantity for "${productName}" must be greater than zero.`)
+  }
+
+  const isBatchExpiredAt = (b: Batch): boolean => {
+    if (b.status === 'expired') return true
+    const days = getDaysUntilExpiryAt(b.expiryDate, refDate)
+    return days !== null && days < 0
+  }
+
+  const eligible = batches
+    .filter((b) => {
+      if (b.quantity <= 0) return false
+      if (b.status !== 'active') return false
+      if (blockExpired && isBatchExpiredAt(b)) return false
+      return true
+    })
+    .sort((a, b) => {
+      const expCmp = a.expiryDate.localeCompare(b.expiryDate)
+      if (expCmp !== 0) return expCmp
+      const createdCmp = (a.createdAt || '').localeCompare(b.createdAt || '')
+      if (createdCmp !== 0) return createdCmp
+      return a.batchNumber.localeCompare(b.batchNumber)
+    })
+
+  const availableSellable = eligible.reduce((sum, b) => sum + b.quantity, 0)
+  if (availableSellable < requestedQty) {
+    const expiredStock = batches
+      .filter((b) => b.quantity > 0 && isBatchExpiredAt(b))
+      .reduce((sum, b) => sum + b.quantity, 0)
+    const blockedStock = batches
+      .filter((b) => b.quantity > 0 && (b.status === 'damaged' || b.status === 'inactive'))
+      .reduce((sum, b) => sum + b.quantity, 0)
+
+    if (availableSellable === 0 && expiredStock > 0) {
+      throw new Error(
+        `"${productName}" cannot be sold because all remaining batches (${expiredStock} units) are expired.`
+      )
+    }
+    if (availableSellable === 0 && blockedStock > 0) {
+      throw new Error(
+        `"${productName}" cannot be sold because remaining batches (${blockedStock} units) are marked damaged or inactive.`
+      )
+    }
+    throw new Error(
+      `Insufficient eligible non-expired stock for "${productName}". Available: ${availableSellable}, Requested: ${requestedQty}.`
+    )
+  }
+
+  const allocations: BatchAllocation[] = []
+  let remaining = requestedQty
+  for (const batch of eligible) {
+    if (remaining <= 0) break
+    const take = Math.min(batch.quantity, remaining)
+    allocations.push({
+      batchId: batch.id,
+      batchNumber: batch.batchNumber,
+      expiryDate: batch.expiryDate,
+      quantity: take,
+      purchasePrice: batch.purchasePrice,
+      sellingPrice: batch.sellingPrice,
+      returnedQuantity: 0,
+    })
+    remaining -= take
+  }
+
+  return { allocations, availableSellable }
+}
+
+export interface ExpiryWindowBucketStats {
+  batchCount: number
+  units: number
+  costValue: number
+}
+
+export interface ExpirySummaryReport {
+  activeSellable: ExpiryWindowBucketStats
+  expiring30: ExpiryWindowBucketStats
+  expiring60: ExpiryWindowBucketStats // cumulative: 0..60 days
+  expiring90: ExpiryWindowBucketStats // cumulative: 0..90 days
+  expired: ExpiryWindowBucketStats
+  damaged: ExpiryWindowBucketStats
+  inactive: ExpiryWindowBucketStats
+  depletedCount: number
+}
+
+/**
+ * Computes comprehensive batch-level expiry window summary (30d / 60d / 90d / expired / damaged / inactive).
+ * Strictly excludes expired, damaged, inactive, and depleted stock from `activeSellable`.
+ */
+export function calculateExpirySummary(
+  batches: Batch[],
+  products: Product[],
+  referenceDate: Date = new Date()
+): ExpirySummaryReport {
+  const productMap = new Map(products.map((p) => [p.id, p]))
+  const empty = (): ExpiryWindowBucketStats => ({ batchCount: 0, units: 0, costValue: 0 })
+
+  const activeSellable = empty()
+  const expiring30 = empty()
+  const expiring60 = empty()
+  const expiring90 = empty()
+  const expired = empty()
+  const damaged = empty()
+  const inactive = empty()
+  let depletedCount = 0
+
+  const addTo = (target: ExpiryWindowBucketStats, b: Batch) => {
+    target.batchCount += 1
+    target.units += b.quantity
+    target.costValue = roundBdt(target.costValue + b.quantity * b.purchasePrice)
+  }
+
+  for (const b of batches) {
+    const prod = productMap.get(b.productId)
+    if (prod && (prod.isService || isProductDeleted(prod))) continue
+
+    if (b.quantity <= 0) {
+      depletedCount += 1
+      continue
+    }
+
+    if (b.status === 'damaged') {
+      addTo(damaged, b)
+      continue
+    }
+
+    const bucket = classifyBatchExpiry(b, referenceDate)
+    if (bucket === 'expired') {
+      addTo(expired, b)
+      continue
+    }
+
+    if (b.status === 'inactive') {
+      addTo(inactive, b)
+      continue
+    }
+
+    if (b.status === 'active') {
+      addTo(activeSellable, b)
+      if (bucket === 'expiring_30') {
+        addTo(expiring30, b)
+        addTo(expiring60, b)
+        addTo(expiring90, b)
+      } else if (bucket === 'expiring_60') {
+        addTo(expiring60, b)
+        addTo(expiring90, b)
+      } else if (bucket === 'expiring_90') {
+        addTo(expiring90, b)
+      }
+    }
+  }
+
+  return {
+    activeSellable,
+    expiring30,
+    expiring60,
+    expiring90,
+    expired,
+    damaged,
+    inactive,
+    depletedCount,
+  }
+}
+

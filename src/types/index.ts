@@ -124,6 +124,7 @@ export interface Batch {
   productId: string
   productName: string
   sku: string
+  manufacturer?: string
   batchNumber: string
   shelfLocation?: string
   manufacturingDate: string
@@ -132,9 +133,12 @@ export interface Batch {
   initialQuantity: number
   purchasePrice: number
   sellingPrice: number
+  mrp?: number
   supplierId?: string
+  supplierName?: string
   purchaseId?: string
-  status: 'active' | 'depleted' | 'expired' | 'damaged'
+  purchaseNumber?: string
+  status: 'active' | 'inactive' | 'depleted' | 'expired' | 'damaged'
   createdAt: string
   updatedAt: string
 }
