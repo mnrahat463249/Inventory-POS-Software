@@ -3,6 +3,7 @@ import { isExpiredDate, isExpiringSoonDate, parseDateSafe } from './date'
 import type {
   Batch,
   BatchAllocation,
+  DeliveryStatus,
   Expense,
   Product,
   ProductClassification,
@@ -412,8 +413,19 @@ export interface PeriodFinancialMetrics {
   hasUncategorizedCounterSales: boolean
 }
 
+function toLocalDateKey(iso: string): string {
+  if (!iso) return ''
+  // Date-only strings (e.g. '2026-12-08') are already calendar dates — do not timezone-shift them
+  if (iso.length === 10 && /^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso
+  const parsed = new Date(iso)
+  if (!Number.isNaN(parsed.getTime())) {
+    return format(parsed, 'yyyy-MM-dd')
+  }
+  return iso.slice(0, 10)
+}
+
 function isIsoInRange(iso: string, dateFrom?: string, dateTo?: string): boolean {
-  const day = iso.slice(0, 10)
+  const day = toLocalDateKey(iso)
   if (dateFrom && day < dateFrom) return false
   if (dateTo && day > dateTo) return false
   return true
@@ -816,7 +828,7 @@ export function calculateProductIntelligence(params: {
     const netQty = Math.max(0, item.quantity - (item.returnedQuantity || 0))
     if (netQty <= 0) continue
 
-    const saleDay = sale.createdAt.slice(0, 10)
+    const saleDay = toLocalDateKey(sale.createdAt)
     const prevLast = lastSoldMap.get(item.productId)
     if (!prevLast || sale.createdAt > prevLast) {
       lastSoldMap.set(item.productId, sale.createdAt)
@@ -1615,5 +1627,627 @@ export function formatNextGrnNumber(
     grnNumber: `GRN-${year}-${String(nextSeq).padStart(4, '0')}`,
     nextSeq,
   }
+}
+
+/* ============================================================================
+ * STEP 7 — COMMERCIAL & PROFIT, PHARMACY/NON-PHARMACY ALLOCATION & DELIVERY
+ * ========================================================================== */
+
+export interface ClassificationProfitRow {
+  classification: ProductClassification
+  label: string
+  netUnitsSold: number
+  grossSales: number
+  itemDiscounts: number
+  invoiceDiscounts: number
+  returnsSubtotal: number
+  netSales: number
+  cogs: number
+  grossProfit: number
+  grossMarginPct: number
+}
+
+export interface ProductProfitRow {
+  productId: string
+  productName: string
+  sku: string
+  categoryId: string
+  categoryName: string
+  manufacturer: string
+  productType: ProductClassification
+  netUnitsSold: number
+  grossSales: number
+  discountsTotal: number
+  returnsSubtotal: number
+  netSales: number
+  cogs: number
+  grossProfit: number
+  grossMarginPct: number
+}
+
+export interface CategoryProfitRow {
+  categoryId: string
+  categoryName: string
+  netUnitsSold: number
+  netSales: number
+  cogs: number
+  grossProfit: number
+  grossMarginPct: number
+}
+
+export interface ExpenseBreakdownRow {
+  category: string
+  count: number
+  amount: number
+  sharePct: number
+}
+
+export interface DailyProfitPoint {
+  date: string
+  netSales: number
+  cogs: number
+  grossProfit: number
+  expenses: number
+  netProfit: number
+}
+
+export interface TpMrpComparisonRow {
+  productId: string
+  productName: string
+  sku: string
+  manufacturer: string
+  productType: ProductClassification
+  weightedBatchTp: number
+  sellingPrice: number
+  mrp: number
+  sellingProfitPerUnit: number
+  sellingMarginPct: number
+  mrpProfitPerUnit: number
+  mrpMarginPct: number
+  availableUnits: number
+}
+
+export interface CommercialProfitAnalysis {
+  grossSales: number
+  itemDiscounts: number
+  invoiceDiscounts: number
+  totalDiscounts: number
+  returnsSubtotal: number
+  netSales: number
+  salesVat: number
+  returnVat: number
+  netVatLiability: number
+  cogs: number
+  grossProfit: number
+  operatingExpenses: number
+  netOperatingProfit: number
+  grossProfitMargin: number
+  netProfitMargin: number
+  totalNetUnits: number
+  invoicesCount: number
+  classificationBreakdown: ClassificationProfitRow[]
+  productBreakdown: ProductProfitRow[]
+  categoryBreakdown: CategoryProfitRow[]
+  bestPerformingProducts: ProductProfitRow[]
+  lowMarginProducts: ProductProfitRow[]
+  lossMakingProducts: ProductProfitRow[]
+  expenseBreakdown: ExpenseBreakdownRow[]
+  dailyTrend: DailyProfitPoint[]
+}
+
+/**
+ * Item-level Commercial & Profit calculation engine.
+ * - Allocates invoice-level discounts proportionally across items (mixed invoices split accurately
+ *   between Pharmacy and Non-Pharmacy without double-counting item discounts).
+ * - Separates VAT liability strictly from revenue and profit (VAT is NEVER counted as profit).
+ * - Uses per-batch FEFO COGS via `calculateSaleItemNetCogs` and exact return proration via
+ *   `calculateReturnLineBreakdown`.
+ */
+export function calculateCommercialProfitAnalysis(params: {
+  sales: Sale[]
+  saleItems: SaleItem[]
+  products: Product[]
+  expenses: Expense[]
+  dateFrom?: string
+  dateTo?: string
+  classificationFilter?: 'all' | ProductClassification
+  productIdFilter?: string
+  categoryIdFilter?: string
+  manufacturerFilter?: string
+}): CommercialProfitAnalysis {
+  const {
+    sales,
+    saleItems,
+    products,
+    expenses,
+    dateFrom,
+    dateTo,
+    classificationFilter = 'all',
+    productIdFilter = 'all',
+    categoryIdFilter = 'all',
+    manufacturerFilter = 'all',
+  } = params
+
+  const productMap = new Map(products.map((p) => [p.id, p]))
+  const periodSales = sales.filter(
+    (s) => s.status !== 'cancelled' && isIsoInRange(s.createdAt, dateFrom, dateTo)
+  )
+  const periodSaleMap = new Map(periodSales.map((s) => [s.id, s]))
+
+  // Group all sale items by saleId so invoice-level discount ratio is exact even when filtered
+  const itemsBySaleId = new Map<string, SaleItem[]>()
+  for (const item of saleItems) {
+    if (!periodSaleMap.has(item.saleId)) continue
+    const arr = itemsBySaleId.get(item.saleId) || []
+    arr.push(item)
+    itemsBySaleId.set(item.saleId, arr)
+  }
+
+  let grossSales = 0
+  let itemDiscounts = 0
+  let invoiceDiscounts = 0
+  let returnsSubtotal = 0
+  let netSales = 0
+  let salesVat = 0
+  let returnVat = 0
+  let cogs = 0
+  let totalNetUnits = 0
+  const matchedSaleIds = new Set<string>()
+
+  const classMap = new Map<ProductClassification, ClassificationProfitRow>([
+    [
+      'pharmacy',
+      {
+        classification: 'pharmacy',
+        label: 'Pharmacy Items',
+        netUnitsSold: 0,
+        grossSales: 0,
+        itemDiscounts: 0,
+        invoiceDiscounts: 0,
+        returnsSubtotal: 0,
+        netSales: 0,
+        cogs: 0,
+        grossProfit: 0,
+        grossMarginPct: 0,
+      },
+    ],
+    [
+      'non_pharmacy',
+      {
+        classification: 'non_pharmacy',
+        label: 'Non-Pharmacy Items',
+        netUnitsSold: 0,
+        grossSales: 0,
+        itemDiscounts: 0,
+        invoiceDiscounts: 0,
+        returnsSubtotal: 0,
+        netSales: 0,
+        cogs: 0,
+        grossProfit: 0,
+        grossMarginPct: 0,
+      },
+    ],
+  ])
+
+  const prodProfitMap = new Map<string, ProductProfitRow>()
+  const catProfitMap = new Map<string, CategoryProfitRow>()
+  const dailyMap = new Map<string, DailyProfitPoint>()
+
+  for (const sale of periodSales) {
+    const allLines = itemsBySaleId.get(sale.id) || []
+    const totalItemDiscsOnSale = roundBdt(
+      allLines.reduce((sum, l) => sum + Math.max(0, l.discountAmount || 0), 0)
+    )
+    const invoiceLevelDiscOnSale = roundBdt(
+      Math.max(0, (sale.discountAmount || 0) - totalItemDiscsOnSale)
+    )
+    const saleAfterItemDiscs = roundBdt(Math.max(0, sale.subtotal - totalItemDiscsOnSale))
+    const invoiceDiscRatio =
+      saleAfterItemDiscs > 0 ? Math.min(1, invoiceLevelDiscOnSale / saleAfterItemDiscs) : 0
+    const saleDay = toLocalDateKey(sale.createdAt)
+
+    for (const item of allLines) {
+      const prod = productMap.get(item.productId)
+      const productType: ProductClassification = prod ? getEffectiveProductType(prod) : 'pharmacy'
+      const categoryId = prod?.categoryId || 'uncategorized'
+      const categoryName = prod?.categoryName || 'Uncategorized'
+      const manufacturer = prod?.manufacturer || 'Unknown'
+
+      if (classificationFilter !== 'all' && productType !== classificationFilter) continue
+      if (productIdFilter !== 'all' && item.productId !== productIdFilter) continue
+      if (categoryIdFilter !== 'all' && categoryId !== categoryIdFilter) continue
+      if (manufacturerFilter !== 'all' && manufacturer !== manufacturerFilter) continue
+
+      matchedSaleIds.add(sale.id)
+
+      const lineGross = roundBdt(item.quantity * item.unitPrice)
+      const lineItemDisc = roundBdt(Math.min(lineGross, Math.max(0, item.discountAmount || 0)))
+      const lineAfterItem = roundBdt(Math.max(0, lineGross - lineItemDisc))
+      const lineInvoiceDisc = roundBdt(lineAfterItem * invoiceDiscRatio)
+      const lineNetBeforeReturn = roundBdt(Math.max(0, lineAfterItem - lineInvoiceDisc))
+
+      const effectiveVatRate = Math.max(0, item.vatRate ?? sale.vatRate ?? 0)
+      const lineSalesVat = roundBdt((lineNetBeforeReturn * effectiveVatRate) / 100)
+
+      const returnedQty = Math.min(item.quantity, Math.max(0, item.returnedQuantity || 0))
+      const retBreakdown = calculateReturnLineBreakdown(sale, item, returnedQty, allLines)
+
+      const lineNetSales = roundBdt(lineNetBeforeReturn - retBreakdown.netSubtotalRefund)
+      const lineNetUnits = Math.max(0, item.quantity - returnedQty)
+      const lineCogs = calculateSaleItemNetCogs(item)
+      const lineGrossProfit = roundBdt(lineNetSales - lineCogs)
+
+      grossSales = roundBdt(grossSales + lineGross)
+      itemDiscounts = roundBdt(itemDiscounts + lineItemDisc)
+      invoiceDiscounts = roundBdt(invoiceDiscounts + lineInvoiceDisc)
+      returnsSubtotal = roundBdt(returnsSubtotal + retBreakdown.netSubtotalRefund)
+      netSales = roundBdt(netSales + lineNetSales)
+      salesVat = roundBdt(salesVat + lineSalesVat)
+      returnVat = roundBdt(returnVat + retBreakdown.vatRefund)
+      cogs = roundBdt(cogs + lineCogs)
+      totalNetUnits += lineNetUnits
+
+      // Classification rollup
+      const cRow = classMap.get(productType)!
+      cRow.netUnitsSold += lineNetUnits
+      cRow.grossSales = roundBdt(cRow.grossSales + lineGross)
+      cRow.itemDiscounts = roundBdt(cRow.itemDiscounts + lineItemDisc)
+      cRow.invoiceDiscounts = roundBdt(cRow.invoiceDiscounts + lineInvoiceDisc)
+      cRow.returnsSubtotal = roundBdt(cRow.returnsSubtotal + retBreakdown.netSubtotalRefund)
+      cRow.netSales = roundBdt(cRow.netSales + lineNetSales)
+      cRow.cogs = roundBdt(cRow.cogs + lineCogs)
+      cRow.grossProfit = roundBdt(cRow.netSales - cRow.cogs)
+
+      // Product rollup
+      const pRow = prodProfitMap.get(item.productId) || {
+        productId: item.productId,
+        productName: item.productName,
+        sku: item.sku,
+        categoryId,
+        categoryName,
+        manufacturer,
+        productType,
+        netUnitsSold: 0,
+        grossSales: 0,
+        discountsTotal: 0,
+        returnsSubtotal: 0,
+        netSales: 0,
+        cogs: 0,
+        grossProfit: 0,
+        grossMarginPct: 0,
+      }
+      pRow.netUnitsSold += lineNetUnits
+      pRow.grossSales = roundBdt(pRow.grossSales + lineGross)
+      pRow.discountsTotal = roundBdt(pRow.discountsTotal + lineItemDisc + lineInvoiceDisc)
+      pRow.returnsSubtotal = roundBdt(pRow.returnsSubtotal + retBreakdown.netSubtotalRefund)
+      pRow.netSales = roundBdt(pRow.netSales + lineNetSales)
+      pRow.cogs = roundBdt(pRow.cogs + lineCogs)
+      pRow.grossProfit = roundBdt(pRow.netSales - pRow.cogs)
+      prodProfitMap.set(item.productId, pRow)
+
+      // Category rollup
+      const catRow = catProfitMap.get(categoryId) || {
+        categoryId,
+        categoryName,
+        netUnitsSold: 0,
+        netSales: 0,
+        cogs: 0,
+        grossProfit: 0,
+        grossMarginPct: 0,
+      }
+      catRow.netUnitsSold += lineNetUnits
+      catRow.netSales = roundBdt(catRow.netSales + lineNetSales)
+      catRow.cogs = roundBdt(catRow.cogs + lineCogs)
+      catRow.grossProfit = roundBdt(catRow.netSales - catRow.cogs)
+      catProfitMap.set(categoryId, catRow)
+
+      // Daily trend rollup
+      const dPt = dailyMap.get(saleDay) || {
+        date: saleDay,
+        netSales: 0,
+        cogs: 0,
+        grossProfit: 0,
+        expenses: 0,
+        netProfit: 0,
+      }
+      dPt.netSales = roundBdt(dPt.netSales + lineNetSales)
+      dPt.cogs = roundBdt(dPt.cogs + lineCogs)
+      dPt.grossProfit = roundBdt(dPt.grossProfit + lineGrossProfit)
+      dailyMap.set(saleDay, dPt)
+    }
+  }
+
+  // Operating expenses for the period
+  const periodExpenses = expenses.filter((e) => isIsoInRange(e.expenseDate, dateFrom, dateTo))
+  const operatingExpenses = roundBdt(periodExpenses.reduce((sum, e) => sum + (e.amount || 0), 0))
+
+  const expCatMap = new Map<string, { count: number; amount: number }>()
+  for (const e of periodExpenses) {
+    const label = e.categoryName || 'General'
+    const cur = expCatMap.get(label) || { count: 0, amount: 0 }
+    cur.count += 1
+    cur.amount = roundBdt(cur.amount + (e.amount || 0))
+    expCatMap.set(label, cur)
+
+    const expDay = e.expenseDate.slice(0, 10)
+    const dPt = dailyMap.get(expDay) || {
+      date: expDay,
+      netSales: 0,
+      cogs: 0,
+      grossProfit: 0,
+      expenses: 0,
+      netProfit: 0,
+    }
+    dPt.expenses = roundBdt(dPt.expenses + (e.amount || 0))
+    dailyMap.set(expDay, dPt)
+  }
+
+  const totalDiscounts = roundBdt(itemDiscounts + invoiceDiscounts)
+  const netVatLiability = roundBdt(salesVat - returnVat)
+  const grossProfit = roundBdt(netSales - cogs)
+  const netOperatingProfit = roundBdt(grossProfit - operatingExpenses)
+  const grossProfitMargin = netSales > 0 ? roundBdt((grossProfit / netSales) * 100) : 0
+  const netProfitMargin = netSales > 0 ? roundBdt((netOperatingProfit / netSales) * 100) : 0
+
+  const classificationBreakdown = Array.from(classMap.values()).map((c) => ({
+    ...c,
+    grossMarginPct: c.netSales > 0 ? roundBdt((c.grossProfit / c.netSales) * 100) : 0,
+  }))
+
+  const productBreakdown = Array.from(prodProfitMap.values())
+    .map((p) => ({
+      ...p,
+      grossMarginPct: p.netSales > 0 ? roundBdt((p.grossProfit / p.netSales) * 100) : 0,
+    }))
+    .sort((a, b) => b.grossProfit - a.grossProfit)
+
+  const categoryBreakdown = Array.from(catProfitMap.values())
+    .map((c) => ({
+      ...c,
+      grossMarginPct: c.netSales > 0 ? roundBdt((c.grossProfit / c.netSales) * 100) : 0,
+    }))
+    .sort((a, b) => b.grossProfit - a.grossProfit)
+
+  const bestPerformingProducts = productBreakdown.filter((p) => p.grossProfit > 0).slice(0, 5)
+  const lowMarginProducts = productBreakdown
+    .filter((p) => p.netSales > 0 && p.grossProfit >= 0 && p.grossMarginPct < 15)
+    .sort((a, b) => a.grossMarginPct - b.grossMarginPct)
+  const lossMakingProducts = productBreakdown
+    .filter((p) => p.grossProfit < 0)
+    .sort((a, b) => a.grossProfit - b.grossProfit)
+
+  const expenseBreakdown: ExpenseBreakdownRow[] = Array.from(expCatMap.entries())
+    .map(([category, v]) => ({
+      category,
+      count: v.count,
+      amount: v.amount,
+      sharePct: operatingExpenses > 0 ? roundBdt((v.amount / operatingExpenses) * 100) : 0,
+    }))
+    .sort((a, b) => b.amount - a.amount)
+
+  const dailyTrend = Array.from(dailyMap.values())
+    .map((d) => ({
+      ...d,
+      netProfit: roundBdt(d.grossProfit - d.expenses),
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date))
+
+  return {
+    grossSales,
+    itemDiscounts,
+    invoiceDiscounts,
+    totalDiscounts,
+    returnsSubtotal,
+    netSales,
+    salesVat,
+    returnVat,
+    netVatLiability,
+    cogs,
+    grossProfit,
+    operatingExpenses,
+    netOperatingProfit,
+    grossProfitMargin,
+    netProfitMargin,
+    totalNetUnits,
+    invoicesCount: matchedSaleIds.size,
+    classificationBreakdown,
+    productBreakdown,
+    categoryBreakdown,
+    bestPerformingProducts,
+    lowMarginProducts,
+    lossMakingProducts,
+    expenseBreakdown,
+    dailyTrend,
+  }
+}
+
+/**
+ * Computes Trade Price (TP) vs Selling Price vs MRP margin comparison across active catalog products
+ * using weighted active non-expired batch TP cost when batches exist.
+ */
+export function calculateTpMrpComparison(
+  products: Product[],
+  batches: Batch[]
+): TpMrpComparisonRow[] {
+  const activeBatchesByProd = new Map<string, Batch[]>()
+  for (const b of batches) {
+    if (b.quantity > 0 && b.status === 'active' && !isExpiredDate(b.expiryDate)) {
+      const arr = activeBatchesByProd.get(b.productId) || []
+      arr.push(b)
+      activeBatchesByProd.set(b.productId, arr)
+    }
+  }
+
+  return products
+    .filter((p) => !p.isService && !isProductDeleted(p) && p.status === 'active')
+    .map((p) => {
+      const pBatches = activeBatchesByProd.get(p.id) || []
+      const availableUnits = pBatches.reduce((s, b) => s + b.quantity, 0)
+      const weightedBatchTp =
+        availableUnits > 0
+          ? roundBdt(
+              pBatches.reduce((s, b) => s + b.quantity * b.purchasePrice, 0) / availableUnits
+            )
+          : roundBdt(p.purchasePrice)
+      const sellingPrice = roundBdt(p.sellingPrice)
+      const mrp = roundBdt(p.mrp ?? p.sellingPrice)
+      const sellingProfitPerUnit = roundBdt(sellingPrice - weightedBatchTp)
+      const mrpProfitPerUnit = roundBdt(mrp - weightedBatchTp)
+      return {
+        productId: p.id,
+        productName: p.name,
+        sku: p.sku,
+        manufacturer: p.manufacturer || 'Unknown',
+        productType: getEffectiveProductType(p),
+        weightedBatchTp,
+        sellingPrice,
+        mrp,
+        sellingProfitPerUnit,
+        sellingMarginPct:
+          sellingPrice > 0 ? roundBdt((sellingProfitPerUnit / sellingPrice) * 100) : 0,
+        mrpProfitPerUnit,
+        mrpMarginPct: mrp > 0 ? roundBdt((mrpProfitPerUnit / mrp) * 100) : 0,
+        availableUnits,
+      }
+    })
+    .sort((a, b) => b.mrpMarginPct - a.mrpMarginPct)
+}
+
+export interface SaleItemDeliveryProgress {
+  deliverable: number
+  delivered: number
+  remaining: number
+}
+
+/**
+ * Backward-compatibly computes deliverable, delivered, and remaining quantities for a SaleItem.
+ * Returned units are excluded from deliverable quantity.
+ */
+export function getSaleItemDeliveryProgress(
+  sale: Pick<Sale, 'deliveryStatus'>,
+  item: Pick<SaleItem, 'quantity' | 'returnedQuantity' | 'deliveredQuantity'>
+): SaleItemDeliveryProgress {
+  const deliverable = Math.max(0, item.quantity - (item.returnedQuantity || 0))
+  const delivered =
+    typeof item.deliveredQuantity === 'number'
+      ? Math.min(deliverable, Math.max(0, item.deliveredQuantity))
+      : sale.deliveryStatus === 'delivered'
+        ? deliverable
+        : 0
+  const remaining = Math.max(0, deliverable - delivered)
+  return { deliverable, delivered, remaining }
+}
+
+export interface SaleDeliverySummary {
+  status: DeliveryStatus
+  totalDeliverable: number
+  totalDelivered: number
+  totalRemaining: number
+}
+
+export function getSaleDeliverySummary(
+  sale: Pick<Sale, 'deliveryStatus' | 'deliveryCharge'>,
+  items: Pick<SaleItem, 'quantity' | 'returnedQuantity' | 'deliveredQuantity'>[]
+): SaleDeliverySummary {
+  let totalDeliverable = 0
+  let totalDelivered = 0
+  let totalRemaining = 0
+  for (const item of items) {
+    const p = getSaleItemDeliveryProgress(sale, item)
+    totalDeliverable += p.deliverable
+    totalDelivered += p.delivered
+    totalRemaining += p.remaining
+  }
+
+  let status: DeliveryStatus = sale.deliveryStatus || 'pending'
+  if (sale.deliveryStatus !== 'cancelled') {
+    if (totalDeliverable > 0 && totalRemaining === 0 && totalDelivered > 0) {
+      status = 'delivered'
+    } else if (totalDelivered > 0 && totalRemaining > 0) {
+      status = 'partial_delivered'
+    }
+  }
+
+  return { status, totalDeliverable, totalDelivered, totalRemaining }
+}
+
+/**
+ * Validates partial or full delivery dispatch quantities against remaining deliverable units.
+ * Strictly blocks over-delivery and negative quantities, and computes the exact next status.
+ */
+export function validateDeliveryDispatch(params: {
+  sale: Pick<Sale, 'invoiceNumber' | 'deliveryStatus' | 'status'>
+  saleItems: SaleItem[]
+  dispatchLines: { saleItemId: string; quantityToDeliver: number }[]
+  requestedStatus?: DeliveryStatus
+}): {
+  updates: { saleItemId: string; productName: string; quantityDeliveredNow: number; nextDeliveredTotal: number }[]
+  nextStatus: DeliveryStatus
+  totalDeliveredNow: number
+} {
+  const { sale, saleItems, dispatchLines, requestedStatus } = params
+  if (sale.status === 'cancelled' || sale.status === 'returned') {
+    throw new Error(`Cannot dispatch delivery for ${sale.status} invoice ${sale.invoiceNumber}.`)
+  }
+
+  const itemMap = new Map(saleItems.map((i) => [i.id, i]))
+  const updates: {
+    saleItemId: string
+    productName: string
+    quantityDeliveredNow: number
+    nextDeliveredTotal: number
+  }[] = []
+  let totalDeliveredNow = 0
+
+  for (const line of dispatchLines) {
+    const si = itemMap.get(line.saleItemId)
+    if (!si) continue
+    const qty = Number(line.quantityToDeliver) || 0
+    if (qty < 0 || !Number.isInteger(qty)) {
+      throw new Error(`Delivery quantity for "${si.productName}" must be a non-negative whole number.`)
+    }
+    if (qty === 0) continue
+
+    const progress = getSaleItemDeliveryProgress(sale, si)
+    if (qty > progress.remaining) {
+      throw new Error(
+        `Cannot deliver ${qty} units of "${si.productName}". Remaining deliverable quantity is only ${progress.remaining}.`
+      )
+    }
+
+    updates.push({
+      saleItemId: si.id,
+      productName: si.productName,
+      quantityDeliveredNow: qty,
+      nextDeliveredTotal: progress.delivered + qty,
+    })
+    totalDeliveredNow += qty
+  }
+
+  // Compute resulting status cleanly
+  const updatedById = new Map(updates.map((u) => [u.saleItemId, u.nextDeliveredTotal]))
+  let totalDeliverableAfter = 0
+  let totalDeliveredAfter = 0
+  for (const si of saleItems) {
+    const prog = getSaleItemDeliveryProgress(sale, si)
+    totalDeliverableAfter += prog.deliverable
+    totalDeliveredAfter += updatedById.has(si.id) ? updatedById.get(si.id)! : prog.delivered
+  }
+
+  let nextStatus: DeliveryStatus
+  if (requestedStatus === 'cancelled') {
+    if (totalDeliveredNow > 0) {
+      throw new Error('Cannot cancel delivery while dispatching units in the same update.')
+    }
+    nextStatus = 'cancelled'
+  } else if (totalDeliverableAfter > 0 && totalDeliveredAfter >= totalDeliverableAfter) {
+    nextStatus = 'delivered'
+  } else if (totalDeliveredAfter > 0) {
+    nextStatus = 'partial_delivered'
+  } else {
+    nextStatus = requestedStatus || sale.deliveryStatus || 'pending'
+  }
+
+  return { updates, nextStatus, totalDeliveredNow }
 }
 

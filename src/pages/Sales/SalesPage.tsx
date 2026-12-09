@@ -1,10 +1,11 @@
 import { useMemo, useState } from 'react'
 import type { ColumnDef } from '@tanstack/react-table'
-import { Download, Eye, Printer, ReceiptText, RotateCcw } from 'lucide-react'
+import { Download, Eye, Printer, ReceiptText, RotateCcw, Truck } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   Badge,
   Button,
+  Card,
   Input,
   Label,
   Modal,
@@ -14,19 +15,22 @@ import {
 } from '@/components/common/ui'
 import { DataTable } from '@/components/common/DataTable'
 import { useSaleItems, useSales, useSettings } from '@/hooks/useData'
-import { processSaleReturn } from '@/services/pharmacyService'
+import { processSaleReturn, updateSaleDelivery } from '@/services/pharmacyService'
+import { getSaleDeliverySummary, getSaleItemDeliveryProgress } from '@/utils/calculations'
 import { formatCurrency } from '@/utils/currency'
 import { formatDateTime } from '@/utils/date'
 import { exportToCsv } from '@/utils/export'
 import { printA4Invoice, printThermalReceipt80mm } from '@/utils/printTemplates'
-import type { PaymentMethod, Sale } from '@/types'
+import type { DeliveryStatus, PaymentMethod, Sale } from '@/types'
 
 export function SalesPage() {
   const sales = useSales()
   const allSaleItems = useSaleItems()
   const settings = useSettings()
 
+  const [viewMode, setViewMode] = useState<'all' | 'delivery'>('all')
   const [statusFilter, setStatusFilter] = useState('all')
+  const [deliveryFilter, setDeliveryFilter] = useState<'all' | DeliveryStatus>('all')
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
   const [viewing, setViewing] = useState<Sale | null>(null)
@@ -35,15 +39,48 @@ export function SalesPage() {
   const [refundMethod, setRefundMethod] = useState<Exclude<PaymentMethod, 'split'>>('cash')
   const [returnReason, setReturnReason] = useState('')
 
+  // Sales Delivery Dispatch Modal state
+  const [deliveringSaleId, setDeliveringSaleId] = useState<string | null>(null)
+  const [dlvStatus, setDlvStatus] = useState<DeliveryStatus>('processing')
+  const [dlvAddress, setDlvAddress] = useState('')
+  const [dlvDate, setDlvDate] = useState(new Date().toISOString().slice(0, 10))
+  const [dlvAssignedTo, setDlvAssignedTo] = useState('')
+  const [dlvNotes, setDlvNotes] = useState('')
+  const [dlvQtyMap, setDlvQtyMap] = useState<Record<string, number>>({})
+  const [savingDelivery, setSavingDelivery] = useState(false)
+
+  const saleItemsBySaleId = useMemo(() => {
+    const map = new Map<string, typeof allSaleItems>()
+    for (const item of allSaleItems) {
+      const arr = map.get(item.saleId) || []
+      arr.push(item)
+      map.set(item.saleId, arr)
+    }
+    return map
+  }, [allSaleItems])
+
   const filtered = useMemo(() => {
     return sales.filter((s) => {
       if (statusFilter !== 'all' && s.paymentStatus !== statusFilter) return false
+      if (
+        viewMode === 'delivery' &&
+        !s.deliveryStatus &&
+        !(s.deliveryCharge > 0) &&
+        !s.deliveryAddress
+      ) {
+        return false
+      }
+      if (deliveryFilter !== 'all') {
+        const items = saleItemsBySaleId.get(s.id) || []
+        const dlvSummary = getSaleDeliverySummary(s, items)
+        if (dlvSummary.status !== deliveryFilter) return false
+      }
       const dateStr = s.createdAt.slice(0, 10)
       if (dateFrom && dateStr < dateFrom) return false
       if (dateTo && dateStr > dateTo) return false
       return true
     })
-  }, [sales, statusFilter, dateFrom, dateTo])
+  }, [sales, statusFilter, viewMode, deliveryFilter, saleItemsBySaleId, dateFrom, dateTo])
 
   const stats = useMemo(() => {
     const gross = filtered.reduce((s, x) => s + x.grandTotal, 0)
@@ -61,6 +98,54 @@ export function SalesPage() {
     () => (returning ? allSaleItems.filter((i) => i.saleId === returning.id) : []),
     [returning, allSaleItems]
   )
+
+  const deliveringSale = useMemo(
+    () => sales.find((s) => s.id === deliveringSaleId) ?? null,
+    [sales, deliveringSaleId]
+  )
+  const deliveringItems = useMemo(
+    () => (deliveringSale ? saleItemsBySaleId.get(deliveringSale.id) || [] : []),
+    [deliveringSale, saleItemsBySaleId]
+  )
+
+  const openDeliveryModal = (sale: Sale) => {
+    const items = saleItemsBySaleId.get(sale.id) || []
+    const summary = getSaleDeliverySummary(sale, items)
+    setDeliveringSaleId(sale.id)
+    setDlvStatus(summary.status === 'pending' ? 'processing' : summary.status)
+    setDlvAddress(sale.deliveryAddress || '')
+    setDlvDate(sale.deliveryDate || new Date().toISOString().slice(0, 10))
+    setDlvAssignedTo(sale.deliveryAssignedTo || '')
+    setDlvNotes(sale.deliveryNotes || '')
+    setDlvQtyMap({})
+  }
+
+  const handleSaveDelivery = async () => {
+    if (!deliveringSale) return
+    setSavingDelivery(true)
+    try {
+      const dispatchLines = Object.entries(dlvQtyMap)
+        .filter(([, q]) => q > 0)
+        .map(([saleItemId, quantityToDeliver]) => ({ saleItemId, quantityToDeliver }))
+      const updated = await updateSaleDelivery({
+        saleId: deliveringSale.id,
+        deliveryAddress: dlvAddress,
+        deliveryDate: dlvDate,
+        deliveryAssignedTo: dlvAssignedTo,
+        deliveryNotes: dlvNotes,
+        requestedStatus: dlvStatus,
+        dispatchLines,
+      })
+      toast.success(
+        `Delivery updated for ${updated.invoiceNumber} (${(updated.deliveryStatus || 'pending').replace('_', ' ').toUpperCase()})`
+      )
+      setDeliveringSaleId(null)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Delivery update failed')
+    } finally {
+      setSavingDelivery(false)
+    }
+  }
 
   const handleReturnSubmit = async () => {
     if (!returning) return
@@ -156,17 +241,55 @@ export function SalesPage() {
         },
       },
       {
+        id: 'delivery',
+        header: 'Delivery',
+        cell: ({ row }) => {
+          const sale = row.original
+          const items = saleItemsBySaleId.get(sale.id) || []
+          const sum = getSaleDeliverySummary(sale, items)
+          const st = sum.status
+          const variant =
+            st === 'delivered'
+              ? 'success'
+              : st === 'partial_delivered'
+                ? 'primary'
+                : st === 'processing'
+                  ? 'warning'
+                  : st === 'cancelled'
+                    ? 'danger'
+                    : 'default'
+          return (
+            <div className="flex flex-col gap-0.5">
+              <Badge variant={variant}>{st.replace('_', ' ').toUpperCase()}</Badge>
+              <span className="text-[10px] text-[#7B8494]">
+                {sum.totalDelivered}/{sum.totalDeliverable} delivered
+              </span>
+            </div>
+          )
+        },
+      },
+      {
         id: 'actions',
         header: 'Actions',
         enableSorting: false,
         cell: ({ row }) => {
           const sale = row.original
-          const items = allSaleItems.filter((i) => i.saleId === sale.id)
+          const items = saleItemsBySaleId.get(sale.id) || []
           return (
             <div className="flex items-center gap-1">
               <Button size="icon" variant="ghost" title="Invoice Details" onClick={() => setViewing(sale)}>
                 <Eye className="h-3.5 w-3.5" />
               </Button>
+              {sale.status !== 'returned' && sale.status !== 'cancelled' && (
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  title="Manage / Dispatch Delivery"
+                  onClick={() => openDeliveryModal(sale)}
+                >
+                  <Truck className="h-3.5 w-3.5 text-[#328CC6]" />
+                </Button>
+              )}
               <Button
                 size="icon"
                 variant="ghost"
@@ -202,7 +325,7 @@ export function SalesPage() {
         },
       },
     ],
-    [allSaleItems, settings]
+    [saleItemsBySaleId, settings]
   )
 
   return (
@@ -247,6 +370,39 @@ export function SalesPage() {
         <StatCard label="Returned Invoices" value={stats.returnsCount} tone="warning" />
       </div>
 
+      <Card className="p-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <Button
+            size="sm"
+            variant={viewMode === 'all' ? 'primary' : 'secondary'}
+            onClick={() => setViewMode('all')}
+          >
+            All Sales Invoices ({sales.length})
+          </Button>
+          <Button
+            size="sm"
+            variant={viewMode === 'delivery' ? 'primary' : 'secondary'}
+            onClick={() => setViewMode('delivery')}
+          >
+            <Truck className="h-3.5 w-3.5" />
+            Delivery Tracking
+          </Button>
+        </div>
+        <Select
+          aria-label="Filter by delivery status"
+          value={deliveryFilter}
+          onChange={(e) => setDeliveryFilter(e.target.value as 'all' | DeliveryStatus)}
+          className="h-8 w-44 text-xs"
+        >
+          <option value="all">All Delivery Statuses</option>
+          <option value="pending">Pending</option>
+          <option value="processing">Processing</option>
+          <option value="partial_delivered">Partially Delivered</option>
+          <option value="delivered">Delivered</option>
+          <option value="cancelled">Cancelled</option>
+        </Select>
+      </Card>
+
       <DataTable
         data={filtered}
         columns={columns}
@@ -281,6 +437,183 @@ export function SalesPage() {
           </>
         }
       />
+
+      {/* Sales Delivery Dispatch & Tracking Modal */}
+      <Modal
+        open={Boolean(deliveringSale)}
+        onOpenChange={(o) => !o && setDeliveringSaleId(null)}
+        title={`Sales Delivery — ${deliveringSale?.invoiceNumber || ''}`}
+        description="Track and dispatch partial or full deliveries without modifying invoice financial totals or payment history."
+        maxWidthClass="max-w-2xl"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setDeliveringSaleId(null)}>
+              Cancel
+            </Button>
+            <Button onClick={handleSaveDelivery} disabled={savingDelivery}>
+              <Truck className="h-3.5 w-3.5" />
+              {savingDelivery ? 'Saving...' : 'Save Delivery Update'}
+            </Button>
+          </>
+        }
+      >
+        {deliveringSale && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 rounded-lg border border-[#E5EAF0] bg-[#F8FAFC] p-3">
+              <div>
+                <span className="text-[#7B8494] block">Customer &amp; Contact</span>
+                <span className="font-bold text-[#202B3C]">{deliveringSale.customerName}</span>
+                {deliveringSale.customerPhone && (
+                  <span className="block text-[10px] text-[#7B8494]">{deliveringSale.customerPhone}</span>
+                )}
+              </div>
+              <div>
+                <span className="text-[#7B8494] block">Invoice Grand Total (Locked)</span>
+                <span className="font-bold text-[#328CC6]">
+                  {formatCurrency(deliveringSale.grandTotal)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#7B8494] block">Delivery Charge (Locked)</span>
+                <span className="font-semibold">{formatCurrency(deliveringSale.deliveryCharge)}</span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <Label>Delivery Status</Label>
+                <Select
+                  value={dlvStatus}
+                  onChange={(e) => setDlvStatus(e.target.value as DeliveryStatus)}
+                >
+                  <option value="pending">Pending</option>
+                  <option value="processing">Processing</option>
+                  <option value="partial_delivered">Partially Delivered</option>
+                  <option value="delivered">Delivered</option>
+                  <option value="cancelled">Cancelled</option>
+                </Select>
+              </div>
+              <div>
+                <Label>Delivery Date</Label>
+                <Input type="date" value={dlvDate} onChange={(e) => setDlvDate(e.target.value)} />
+              </div>
+              <div>
+                <Label>Assigned Delivery Person</Label>
+                <Input
+                  value={dlvAssignedTo}
+                  onChange={(e) => setDlvAssignedTo(e.target.value)}
+                  placeholder="e.g. Rider Karim"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <Label>Delivery Address</Label>
+                <Input
+                  value={dlvAddress}
+                  onChange={(e) => setDlvAddress(e.target.value)}
+                  placeholder="House, Road, Area..."
+                />
+              </div>
+              <div>
+                <Label>Delivery Notes</Label>
+                <Input
+                  value={dlvNotes}
+                  onChange={(e) => setDlvNotes(e.target.value)}
+                  placeholder="e.g. Call before arrival, partial drop-off"
+                />
+              </div>
+            </div>
+
+            <div>
+              <h4 className="text-xs font-bold text-[#202B3C] mb-1.5">
+                Dispatch Quantities by Invoice Item
+              </h4>
+              <div className="overflow-x-auto rounded-md border border-[#E5EAF0]">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
+                    <tr>
+                      <th className="p-2">Product</th>
+                      <th className="p-2 text-right">Deliverable</th>
+                      <th className="p-2 text-right">Delivered</th>
+                      <th className="p-2 text-right">Remaining</th>
+                      <th className="p-2 text-right">Deliver Now</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#F1F5F9]">
+                    {deliveringItems.map((si) => {
+                      const prog = getSaleItemDeliveryProgress(deliveringSale, si)
+                      return (
+                        <tr key={si.id}>
+                          <td className="p-2 font-medium">{si.productName}</td>
+                          <td className="p-2 text-right">{prog.deliverable}</td>
+                          <td className="p-2 text-right text-[#299D50] font-semibold">
+                            {prog.delivered}
+                          </td>
+                          <td className="p-2 text-right font-bold text-[#B87514]">
+                            {prog.remaining}
+                          </td>
+                          <td className="p-2 text-right">
+                            <Input
+                              type="number"
+                              min="0"
+                              max={prog.remaining}
+                              disabled={prog.remaining <= 0}
+                              aria-label={`Deliver quantity for ${si.productName}`}
+                              className="h-7 w-16 text-xs text-right ml-auto"
+                              value={dlvQtyMap[si.id] ?? 0}
+                              onChange={(e) => {
+                                const val = Math.max(0, Math.floor(Number(e.target.value) || 0))
+                                setDlvQtyMap((prev) => ({ ...prev, [si.id]: val }))
+                              }}
+                            />
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {deliveringSale.deliveryHistory && deliveringSale.deliveryHistory.length > 0 && (
+              <div>
+                <h4 className="text-xs font-bold text-[#202B3C] mb-1.5">
+                  Delivery History ({deliveringSale.deliveryHistory.length})
+                </h4>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {deliveringSale.deliveryHistory.map((h) => (
+                    <div
+                      key={h.id}
+                      className="rounded-md border border-[#E5EAF0] bg-[#F8FAFC] px-3 py-2 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold uppercase text-[#328CC6]">
+                          {h.status.replace('_', ' ')}
+                        </span>
+                        <span className="text-[#7B8494]">
+                          {formatDateTime(h.deliveredAt)} • {h.recordedBy}
+                        </span>
+                      </div>
+                      {h.assignedPerson && (
+                        <div className="text-[#5A6577]">Rider: {h.assignedPerson}</div>
+                      )}
+                      {h.items && h.items.length > 0 && (
+                        <div className="text-[#299D50] font-medium">
+                          Dispatched:{' '}
+                          {h.items.map((i) => `${i.productName} (×${i.quantityDelivered})`).join(', ')}
+                        </div>
+                      )}
+                      {h.notes && <div className="text-[#7B8494]">{h.notes}</div>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
 
       {/* Invoice Details Modal */}
       <Modal

@@ -11,6 +11,7 @@ import {
   getPurchaseItemProgress,
   isProductDeleted,
   roundBdt,
+  validateDeliveryDispatch,
   validateGrnReceiveLines,
   validateProductUniqueness,
   type GrnLineInput,
@@ -26,6 +27,8 @@ import type {
   Brand,
   Category,
   Customer,
+  DeliveryHistoryEntry,
+  DeliveryStatus,
   Doctor,
   DraftSale,
   Expense,
@@ -1149,6 +1152,85 @@ export async function completePosCheckout(
   await refreshSystemNotifications()
 
   return { sale: finalizedSale, items: finalizedItems }
+}
+
+/**
+ * Updates Sales Delivery tracking & dispatches partial or full item deliveries
+ * without EVER mutating invoice financial totals, discounts, VAT, or payment history.
+ */
+export async function updateSaleDelivery(params: {
+  saleId: string
+  deliveryAddress?: string
+  deliveryDate?: string
+  deliveryNotes?: string
+  deliveryAssignedTo?: string
+  requestedStatus?: DeliveryStatus
+  dispatchLines?: { saleItemId: string; quantityToDeliver: number }[]
+}): Promise<Sale> {
+  const sale = await repositories.sales.getById(params.saleId)
+  if (!sale) throw new Error('Sale invoice not found.')
+
+  const saleItems = await db.saleItems.where('saleId').equals(params.saleId).toArray()
+  const validated = validateDeliveryDispatch({
+    sale,
+    saleItems,
+    dispatchLines: params.dispatchLines ?? [],
+    requestedStatus: params.requestedStatus,
+  })
+
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+
+  const historyEntry: DeliveryHistoryEntry = {
+    id: uid('dlv'),
+    status: validated.nextStatus,
+    deliveredAt: now,
+    assignedPerson: params.deliveryAssignedTo?.trim() || sale.deliveryAssignedTo,
+    address: params.deliveryAddress?.trim() || sale.deliveryAddress,
+    notes: params.deliveryNotes?.trim() || undefined,
+    items:
+      validated.updates.length > 0
+        ? validated.updates.map((u) => ({
+            saleItemId: u.saleItemId,
+            productName: u.productName,
+            quantityDelivered: u.quantityDeliveredNow,
+          }))
+        : undefined,
+    recordedBy: actor.name,
+  }
+
+  const nextHistory = [historyEntry, ...(sale.deliveryHistory ?? [])]
+
+  await db.transaction('rw', [db.sales, db.saleItems], async () => {
+    for (const u of validated.updates) {
+      await db.saleItems.update(u.saleItemId, {
+        deliveredQuantity: u.nextDeliveredTotal,
+      })
+    }
+
+    // Strictly update ONLY delivery metadata — never touch subtotal, discount, VAT, grandTotal, or paidAmount
+    await db.sales.update(sale.id, {
+      deliveryStatus: validated.nextStatus,
+      deliveryAddress:
+        params.deliveryAddress !== undefined ? params.deliveryAddress.trim() : sale.deliveryAddress,
+      deliveryDate: params.deliveryDate || sale.deliveryDate || now.slice(0, 10),
+      deliveryNotes:
+        params.deliveryNotes !== undefined ? params.deliveryNotes.trim() : sale.deliveryNotes,
+      deliveryAssignedTo:
+        params.deliveryAssignedTo !== undefined
+          ? params.deliveryAssignedTo.trim()
+          : sale.deliveryAssignedTo,
+      deliveryHistory: nextHistory,
+    })
+  })
+
+  await logActivity(
+    'Delivery',
+    `Delivery ${validated.nextStatus.replace('_', ' ')}`,
+    `Invoice ${sale.invoiceNumber} (${sale.customerName}) — Dispatched ${validated.totalDeliveredNow} unit(s), status: ${validated.nextStatus}${params.deliveryAssignedTo ? `, rider: ${params.deliveryAssignedTo}` : ''}`
+  )
+
+  return (await repositories.sales.getById(sale.id)) ?? sale
 }
 
 export async function processSaleReturn(params: {

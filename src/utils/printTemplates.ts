@@ -430,3 +430,100 @@ export function printGrnVoucher(
   `
   openPrintWindow(`GRN — ${grn.grnNumber}`, html, '@page { size: A4; margin: 12mm; }')
 }
+
+export function printCommercialProfitReport(params: {
+  periodLabel: string
+  grossSales: number
+  itemDiscounts: number
+  invoiceDiscounts: number
+  returnsSubtotal: number
+  netSales: number
+  netVatLiability: number
+  cogs: number
+  grossProfit: number
+  operatingExpenses: number
+  netOperatingProfit: number
+  grossProfitMargin: number
+  netProfitMargin: number
+  classificationRows: {
+    label: string
+    netUnitsSold: number
+    grossSales: number
+    itemDiscounts: number
+    invoiceDiscounts: number
+    returnsSubtotal: number
+    netSales: number
+    cogs: number
+    grossProfit: number
+    grossMarginPct: number
+  }[]
+  settings?: AppSettings
+}): void {
+  const storeName = params.settings?.store.storeName || 'Demo Pharmacy'
+  const classRowsHtml = params.classificationRows
+    .map(
+      (r) => `
+      <tr>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;font-weight:600;">${esc(r.label)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;">${r.netUnitsSold}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;">${formatCurrency(r.grossSales)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;">${formatCurrency(r.itemDiscounts + r.invoiceDiscounts)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;">${formatCurrency(r.returnsSubtotal)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;font-weight:700;">${formatCurrency(r.netSales)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;">${formatCurrency(r.cogs)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;color:#299D50;font-weight:700;">${formatCurrency(r.grossProfit)}</td>
+        <td style="padding:7px;border-bottom:1px solid #E5EAF0;text-align:right;">${r.grossMarginPct.toFixed(2)}%</td>
+      </tr>
+    `
+    )
+    .join('')
+
+  const html = `
+    <div style="max-width:860px;margin:0 auto;font-family:Inter,Arial,sans-serif;color:#202B3C;">
+      <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #328CC6;padding-bottom:12px;margin-bottom:16px;">
+        <div>
+          <div style="font-size:18px;font-weight:800;">${esc(storeName)}</div>
+          <div style="font-size:11px;color:#7B8494;">Commercial &amp; Profit Financial Statement (BDT ৳)</div>
+        </div>
+        <div style="text-align:right;">
+          <div style="font-size:14px;font-weight:700;color:#328CC6;">Period: ${esc(params.periodLabel)}</div>
+          <div style="font-size:11px;color:#7B8494;">Generated: ${formatDateTime(new Date().toISOString())}</div>
+        </div>
+      </div>
+
+      <table style="width:100%;border-collapse:collapse;font-size:12px;margin-bottom:18px;">
+        <tbody>
+          <tr><td style="padding:6px;border-bottom:1px solid #E5EAF0;">Gross Merchandise Sales</td><td style="padding:6px;border-bottom:1px solid #E5EAF0;text-align:right;font-weight:600;">${formatCurrency(params.grossSales)}</td></tr>
+          <tr><td style="padding:6px;border-bottom:1px solid #E5EAF0;">Less: Item-Level Discounts</td><td style="padding:6px;border-bottom:1px solid #E5EAF0;text-align:right;">-${formatCurrency(params.itemDiscounts)}</td></tr>
+          <tr><td style="padding:6px;border-bottom:1px solid #E5EAF0;">Less: Invoice-Level Discounts</td><td style="padding:6px;border-bottom:1px solid #E5EAF0;text-align:right;">-${formatCurrency(params.invoiceDiscounts)}</td></tr>
+          <tr><td style="padding:6px;border-bottom:1px solid #E5EAF0;">Less: Returns / Refunds (Ex-VAT)</td><td style="padding:6px;border-bottom:1px solid #E5EAF0;text-align:right;">-${formatCurrency(params.returnsSubtotal)}</td></tr>
+          <tr style="background:#F8FAFC;"><td style="padding:7px;border-bottom:1px solid #CBD5E1;font-weight:700;">Net Sales Revenue (Ex-VAT)</td><td style="padding:7px;border-bottom:1px solid #CBD5E1;text-align:right;font-weight:800;color:#328CC6;">${formatCurrency(params.netSales)}</td></tr>
+          <tr><td style="padding:6px;border-bottom:1px solid #E5EAF0;">Less: Batch-Level COGS (FEFO TP)</td><td style="padding:6px;border-bottom:1px solid #E5EAF0;text-align:right;">-${formatCurrency(params.cogs)}</td></tr>
+          <tr style="background:#E9F7EE;"><td style="padding:7px;border-bottom:1px solid #BBE5C8;font-weight:700;">Gross Profit (Margin: ${params.grossProfitMargin.toFixed(2)}%)</td><td style="padding:7px;border-bottom:1px solid #BBE5C8;text-align:right;font-weight:800;color:#299D50;">${formatCurrency(params.grossProfit)}</td></tr>
+          <tr><td style="padding:6px;border-bottom:1px solid #E5EAF0;">Less: Operating Expenses</td><td style="padding:6px;border-bottom:1px solid #E5EAF0;text-align:right;">-${formatCurrency(params.operatingExpenses)}</td></tr>
+          <tr style="background:#EBF5FB;"><td style="padding:8px;border-bottom:2px solid #328CC6;font-weight:800;">Net Operating Profit (Margin: ${params.netProfitMargin.toFixed(2)}%)</td><td style="padding:8px;border-bottom:2px solid #328CC6;text-align:right;font-weight:800;">${formatCurrency(params.netOperatingProfit)}</td></tr>
+          <tr><td style="padding:6px;color:#7B8494;">Memo: Net VAT Liability (Excluded from Profit)</td><td style="padding:6px;text-align:right;font-weight:600;color:#7B8494;">${formatCurrency(params.netVatLiability)}</td></tr>
+        </tbody>
+      </table>
+
+      <h3 style="font-size:13px;margin:14px 0 8px;">Pharmacy vs Non-Pharmacy Sales &amp; Profit Allocation</h3>
+      <table style="width:100%;border-collapse:collapse;font-size:11px;">
+        <thead>
+          <tr style="background:#F8FAFC;border-y:1px solid #E5EAF0;">
+            <th style="padding:7px;text-align:left;">Classification</th>
+            <th style="padding:7px;text-align:right;">Net Qty</th>
+            <th style="padding:7px;text-align:right;">Gross Sales</th>
+            <th style="padding:7px;text-align:right;">Discounts</th>
+            <th style="padding:7px;text-align:right;">Returns</th>
+            <th style="padding:7px;text-align:right;">Net Sales</th>
+            <th style="padding:7px;text-align:right;">COGS</th>
+            <th style="padding:7px;text-align:right;">Gross Profit</th>
+            <th style="padding:7px;text-align:right;">Margin %</th>
+          </tr>
+        </thead>
+        <tbody>${classRowsHtml}</tbody>
+      </table>
+    </div>
+  `
+  openPrintWindow(`Commercial & Profit — ${params.periodLabel}`, html, '@page { size: A4 landscape; margin: 12mm; }')
+}

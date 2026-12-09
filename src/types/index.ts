@@ -184,6 +184,28 @@ export interface BatchAllocation {
   returnedQuantity?: number
 }
 
+export type DeliveryStatus =
+  | 'pending'
+  | 'processing'
+  | 'partial_delivered'
+  | 'delivered'
+  | 'cancelled'
+
+export interface DeliveryHistoryEntry {
+  id: string
+  status: DeliveryStatus
+  deliveredAt: string
+  assignedPerson?: string
+  address?: string
+  notes?: string
+  items?: {
+    saleItemId: string
+    productName: string
+    quantityDelivered: number
+  }[]
+  recordedBy: string
+}
+
 export interface SaleItem {
   id: string
   saleId: string
@@ -201,6 +223,7 @@ export interface SaleItem {
   lineTotal: number
   batchAllocations: BatchAllocation[]
   returnedQuantity: number
+  deliveredQuantity?: number
 }
 
 export interface Sale {
@@ -239,6 +262,12 @@ export interface Sale {
   returnedSubtotal?: number
   returnedVatAmount?: number
   returnedTotal?: number
+  deliveryStatus?: DeliveryStatus
+  deliveryAddress?: string
+  deliveryDate?: string
+  deliveryNotes?: string
+  deliveryAssignedTo?: string
+  deliveryHistory?: DeliveryHistoryEntry[]
   notes?: string
   cashierId: string
   cashierName: string

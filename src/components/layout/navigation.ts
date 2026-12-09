@@ -57,6 +57,7 @@ export const SIDEBAR_NAV_ITEMS: NavItem[] = [
   { to: '/suppliers', label: 'Suppliers', icon: Truck, group: 'People & Clinical' },
 
   { to: '/expenses', label: 'Expenses', icon: Wallet, group: 'Finance & System' },
+  { to: '/commercial', label: 'Commercial & Profit', icon: BarChart3, group: 'Finance & System' },
   { to: '/reports', label: 'Reports', icon: BarChart3, group: 'Finance & System' },
   { to: '/staff', label: 'Staff Management', icon: UserCog, group: 'Finance & System' },
   { to: '/notifications', label: 'Notifications', icon: Bell, group: 'Finance & System', showUnreadBadge: true },
