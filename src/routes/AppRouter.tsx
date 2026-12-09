@@ -21,6 +21,7 @@ import { PrescriptionsPage } from '@/pages/Prescriptions/PrescriptionsPage'
 import { DoctorsPage } from '@/pages/Doctors/DoctorsPage'
 import { SuppliersPage } from '@/pages/Suppliers/SuppliersPage'
 import { ExpensesPage } from '@/pages/Expenses/ExpensesPage'
+import { AccountantPage } from '@/pages/Accountant/AccountantPage'
 import { ReportsPage } from '@/pages/Reports/ReportsPage'
 import { CommercialProfitPage } from '@/pages/Commercial/CommercialProfitPage'
 import { StaffPage } from '@/pages/Staff/StaffPage'
@@ -57,6 +58,7 @@ export function AppRouter() {
           <Route path="/doctors" element={<DoctorsPage />} />
           <Route path="/suppliers" element={<SuppliersPage />} />
           <Route path="/expenses" element={<ExpensesPage />} />
+          <Route path="/accountant" element={<AccountantPage />} />
           <Route path="/reports" element={<ReportsPage />} />
           <Route path="/commercial" element={<CommercialProfitPage />} />
           <Route path="/staff" element={<StaffPage />} />

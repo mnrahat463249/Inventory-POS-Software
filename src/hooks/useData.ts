@@ -245,6 +245,34 @@ export function usePayrollRecords(monthKey?: string) {
   )
 }
 
+export function useAccounts() {
+  return useLiveQuery(() => db.accounts.orderBy('code').toArray(), []) ?? []
+}
+
+export function useJournalEntries() {
+  return (
+    useLiveQuery(() => db.journalEntries.orderBy('createdAt').reverse().toArray(), []) ?? []
+  )
+}
+
+export function useCashDrawers() {
+  return (
+    useLiveQuery(() => db.cashDrawers.orderBy('drawerDate').reverse().toArray(), []) ?? []
+  )
+}
+
+export function useFixedAssets() {
+  return (
+    useLiveQuery(() => db.fixedAssets.orderBy('createdAt').reverse().toArray(), []) ?? []
+  )
+}
+
+export function useFiscalYears() {
+  return (
+    useLiveQuery(() => db.fiscalYears.orderBy('startDate').reverse().toArray(), []) ?? []
+  )
+}
+
 export function useActiveStaff() {
   const settings = useSettings()
   const staff = useStaff()

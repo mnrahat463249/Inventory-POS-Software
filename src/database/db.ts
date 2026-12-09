@@ -1,16 +1,21 @@
 import Dexie, { type EntityTable } from 'dexie'
 import type {
+  Account,
   ActivityLog,
   AppSettings,
   Batch,
   Brand,
+  CashDrawerSession,
   Category,
   Customer,
   Doctor,
   DraftSale,
   Expense,
   ExpenseCategory,
+  FiscalYear,
+  FixedAsset,
   GoodsReceivedNote,
+  JournalEntry,
   LoyaltyTransaction,
   MasterRecord,
   NotificationItem,
@@ -65,6 +70,11 @@ export class DemoPharmacyDatabase extends Dexie {
   masterRecords!: EntityTable<MasterRecord, 'id'>
   staffAttendance!: EntityTable<StaffAttendance, 'id'>
   payrollRecords!: EntityTable<PayrollRecord, 'id'>
+  accounts!: EntityTable<Account, 'id'>
+  journalEntries!: EntityTable<JournalEntry, 'id'>
+  cashDrawers!: EntityTable<CashDrawerSession, 'id'>
+  fixedAssets!: EntityTable<FixedAsset, 'id'>
+  fiscalYears!: EntityTable<FiscalYear, 'id'>
 
   constructor() {
     super('DemoPharmacyManagementDB')
@@ -280,6 +290,49 @@ export class DemoPharmacyDatabase extends Dexie {
       masterRecords: 'id, kind, name, code, isActive, createdAt',
       staffAttendance: 'id, staffId, date, status, createdAt',
       payrollRecords: 'id, payrollNumber, staffId, monthKey, status, paidAt, createdAt',
+    })
+
+    // Version 7 (Additive only): Adds Double-Entry Accountant stores (COA, Journals, Cash Drawer, Assets, Fiscal Years)
+    this.version(7).stores({
+      products: 'id, sku, barcode, categoryId, brand, status, expiryDate, name',
+      categories: 'id, name, slug',
+      brands: 'id, name',
+      batches: 'id, productId, batchNumber, expiryDate, status, purchaseId',
+      stockMovements: 'id, productId, batchId, type, referenceId, createdAt',
+      sales:
+        'id, invoiceNumber, customerId, patientId, prescriptionId, doctorId, paymentStatus, paymentMethod, status, createdAt',
+      saleItems: 'id, saleId, productId',
+      draftSales: 'id, updatedAt',
+      purchases:
+        'id, purchaseNumber, supplierId, paymentStatus, stockReceived, purchaseDate, createdAt',
+      purchaseItems: 'id, purchaseId, productId',
+      customers: 'id, customerCode, name, phone, customerType, status, isDefaultWalkIn',
+      patients: 'id, patientCode, name, linkedCustomerId, phone, status',
+      doctors: 'id, doctorCode, name, specialization, phone, status',
+      prescriptions:
+        'id, prescriptionCode, patientId, customerId, doctorId, prescriptionDate, referenceNumber',
+      suppliers: 'id, name, phone',
+      payments: 'id, paymentNumber, entityType, entityId, referenceId, direction, method, createdAt',
+      expenses: 'id, expenseNumber, categoryId, expenseDate, createdAt',
+      expenseCategories: 'id, name',
+      returns: 'id, returnNumber, returnType, referenceId, partyId, createdAt',
+      notifications: 'id, type, severity, read, createdAt',
+      staff: 'id, email, role, status',
+      activityLogs: 'id, staffId, module, createdAt',
+      settings: 'id',
+      requiredItems: 'id, productId, status, source, productType, manufacturer, createdAt',
+      goodsReceivedNotes: 'id, grnNumber, purchaseId, purchaseNumber, supplierId, receivedDate, createdAt',
+      stockSnapshots: 'id, snapshotNumber, snapshotDate, createdAt',
+      orders: 'id, orderNumber, customerId, orderType, status, expectedDate, createdAt',
+      loyaltyTransactions: 'id, customerId, referenceId, type, createdAt',
+      masterRecords: 'id, kind, name, code, isActive, createdAt',
+      staffAttendance: 'id, staffId, date, status, createdAt',
+      payrollRecords: 'id, payrollNumber, staffId, monthKey, status, paidAt, createdAt',
+      accounts: 'id, code, name, type, isActive, createdAt',
+      journalEntries: 'id, entryNumber, entryDate, status, createdAt',
+      cashDrawers: 'id, drawerDate, status, openedAt, closedAt',
+      fixedAssets: 'id, assetCode, name, category, purchaseDate, status, createdAt',
+      fiscalYears: 'id, name, startDate, endDate, status, createdAt',
     })
   }
 }

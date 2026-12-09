@@ -3,16 +3,20 @@ import {
   allocateFefoBatches,
   buildLasaAuditPayload,
   buildStockPositionSummary,
+  calculateDailyCashDrawerSummary,
   calculateEmployeeMonthlyPayroll,
   calculateLoyaltyPointsEarned,
   calculateOrderTotals,
   calculateReturnLineBreakdown,
   calculateSaleTotals,
+  calculateSimpleBalanceSheet,
   calculateWeightedBatchUnitCost,
   computeMultiBatchRestockPlan,
+  DEFAULT_CHART_OF_ACCOUNTS,
   DEFAULT_SETUP_MASTERS,
   findMatchingBatch,
   formatNextGrnNumber,
+  formatNextJournalNumber,
   formatNextOrderNumber,
   formatNextPayrollNumber,
   formatNextSnapshotNumber,
@@ -23,6 +27,7 @@ import {
   toLocalDateKey,
   validateDeliveryDispatch,
   validateGrnReceiveLines,
+  validateJournalEntryLines,
   validateProductUniqueness,
   type GrnLineInput,
 } from '@/utils/calculations'
@@ -30,12 +35,15 @@ import { roundMoney } from '@/utils/currency'
 import { isExpiredDate, isExpiringSoonDate } from '@/utils/date'
 import { createMedicineSvg } from '@/utils/image'
 import type {
+  Account,
+  AccountType,
   ActivityLog,
   AppSettings,
   AttendanceStatus,
   Batch,
   BatchAllocation,
   Brand,
+  CashDrawerSession,
   Category,
   Customer,
   DeliveryHistoryEntry,
@@ -44,8 +52,12 @@ import type {
   DraftSale,
   Expense,
   ExpenseCategory,
+  FiscalYear,
+  FixedAsset,
   GoodsReceivedNote,
   GrnLineItem,
+  JournalEntry,
+  JournalLine,
   LoyaltyTransaction,
   MasterRecord,
   MasterRecordKind,
@@ -3404,6 +3416,378 @@ export async function disburseEmployeePayroll(params: {
     `${updated.payrollNumber} — Paid ৳ ${updated.netPayable.toFixed(2)} to ${updated.staffName} (${params.paymentMethod})`
   )
   return updated
+}
+
+/* ============================================================================
+ * STEP 11 — DOUBLE-ENTRY ACCOUNTANT, CASH DRAWER, ASSETS & FISCAL YEARS
+ * ========================================================================== */
+
+export async function seedDefaultChartOfAccounts(): Promise<number> {
+  const existingCount = await db.accounts.count()
+  if (existingCount > 0) return 0
+  const now = new Date().toISOString()
+  const rows: Account[] = DEFAULT_CHART_OF_ACCOUNTS.map((a) => ({
+    id: uid('acc'),
+    code: a.code,
+    name: a.name,
+    type: a.type,
+    openingBalance: 0,
+    description: a.description,
+    isActive: true,
+    createdAt: now,
+    updatedAt: now,
+  }))
+  await db.accounts.bulkAdd(rows)
+  await logActivity('Accountant', 'Loaded Chart of Accounts', `Seeded ${rows.length} standard pharmacy accounts`)
+  return rows.length
+}
+
+export async function saveAccount(input: {
+  id?: string
+  code: string
+  name: string
+  type: AccountType
+  openingBalance?: number
+  description?: string
+  isActive?: boolean
+}): Promise<Account> {
+  const cleanCode = input.code.trim().toUpperCase()
+  const cleanName = input.name.trim()
+  if (!cleanCode || !cleanName) throw new Error('Account code and name are required.')
+
+  const all = await db.accounts.toArray()
+  const dup = all.find(
+    (a) => a.id !== input.id && a.code.trim().toUpperCase() === cleanCode
+  )
+  if (dup) throw new Error(`Account code "${cleanCode}" already exists.`)
+
+  const existing = input.id ? await repositories.accounts.getById(input.id) : undefined
+  const now = new Date().toISOString()
+  const account: Account = {
+    id: existing?.id || uid('acc'),
+    code: cleanCode,
+    name: cleanName,
+    type: input.type,
+    openingBalance: roundBdt(Number(input.openingBalance) || 0),
+    description: input.description?.trim() || undefined,
+    isActive: input.isActive ?? existing?.isActive ?? true,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  }
+  await repositories.accounts.upsert(account)
+  await logActivity('Accountant', existing ? 'Updated Account' : 'Created Account', `${account.code} — ${account.name}`)
+  return account
+}
+
+export async function createJournalEntry(params: {
+  entryDate: string
+  description: string
+  referenceNo?: string
+  lines: JournalLine[]
+}): Promise<JournalEntry> {
+  const desc = params.description.trim()
+  if (!desc) throw new Error('Journal entry description is required.')
+  const validated = validateJournalEntryLines(params.lines)
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+  const year = new Date().getFullYear()
+  let entry!: JournalEntry
+
+  await db.transaction('rw', [db.journalEntries, db.settings], async () => {
+    const [currentSettings, existing] = await Promise.all([
+      db.settings.get('app_settings'),
+      db.journalEntries.toArray(),
+    ])
+    const { entryNumber, nextSeq } = formatNextJournalNumber(
+      year,
+      currentSettings?.sequences?.lastJournalSeq ?? 0,
+      existing.map((e) => e.entryNumber)
+    )
+    if (currentSettings) {
+      await db.settings.update('app_settings', {
+        sequences: { ...currentSettings.sequences, lastJournalSeq: nextSeq },
+        updatedAt: now,
+      })
+    }
+
+    entry = {
+      id: uid('jrn'),
+      entryNumber,
+      entryDate: params.entryDate || toLocalDateKey(now),
+      description: desc,
+      referenceNo: params.referenceNo?.trim() || undefined,
+      lines: validated.cleanLines,
+      totalDebit: validated.totalDebit,
+      totalCredit: validated.totalCredit,
+      status: 'posted',
+      createdBy: actor.name,
+      createdAt: now,
+    }
+    await db.journalEntries.add(entry)
+  })
+
+  await logActivity(
+    'Accountant',
+    'Posted Manual Journal',
+    `${entry.entryNumber} — ${entry.description} (Dr/Cr ৳ ${entry.totalDebit.toFixed(2)})`
+  )
+  return entry
+}
+
+export async function reverseJournalEntry(entryId: string, reason?: string): Promise<JournalEntry> {
+  const original = await repositories.journalEntries.getById(entryId)
+  if (!original) throw new Error('Journal entry not found.')
+  if (original.status === 'reversed') {
+    throw new Error(`Journal entry ${original.entryNumber} has already been reversed.`)
+  }
+
+  const reversedLines: JournalLine[] = original.lines.map((l) => ({
+    ...l,
+    debit: l.credit,
+    credit: l.debit,
+    memo: `Reversal of ${original.entryNumber}`,
+  }))
+
+  const reversal = await createJournalEntry({
+    entryDate: toLocalDateKey(new Date().toISOString()),
+    description: `Reversal of ${original.entryNumber}: ${reason?.trim() || original.description}`,
+    referenceNo: original.entryNumber,
+    lines: reversedLines,
+  })
+
+  await db.transaction('rw', [db.journalEntries], async () => {
+    await db.journalEntries.update(original.id, {
+      status: 'reversed',
+      reversedByEntryId: reversal.id,
+    })
+    await db.journalEntries.update(reversal.id, {
+      reversesEntryId: original.id,
+    })
+  })
+
+  return (await repositories.journalEntries.getById(reversal.id)) ?? reversal
+}
+
+export async function openCashDrawer(params: {
+  drawerDate: string
+  openingBalance: number
+  manualCashIn?: number
+  manualCashOut?: number
+  notes?: string
+}): Promise<CashDrawerSession> {
+  const [existingForDate, payments, expenses, actor] = await Promise.all([
+    db.cashDrawers.where('drawerDate').equals(params.drawerDate).first(),
+    repositories.payments.getAll(),
+    repositories.expenses.getAll(),
+    getActiveActor(),
+  ])
+  if (existingForDate && existingForDate.status === 'closed') {
+    throw new Error(`Cash drawer for ${params.drawerDate} is already closed.`)
+  }
+
+  const summary = calculateDailyCashDrawerSummary({
+    drawerDate: params.drawerDate,
+    openingBalance: params.openingBalance,
+    manualCashIn: params.manualCashIn ?? existingForDate?.manualCashIn ?? 0,
+    manualCashOut: params.manualCashOut ?? existingForDate?.manualCashOut ?? 0,
+    payments,
+    expenses,
+  })
+
+  const now = new Date().toISOString()
+  const session: CashDrawerSession = {
+    id: existingForDate?.id || uid('drw'),
+    drawerDate: params.drawerDate,
+    openingBalance: summary.openingBalance,
+    manualCashIn: summary.manualCashIn,
+    manualCashOut: summary.manualCashOut,
+    cashSalesIn: summary.cashSalesIn,
+    cashRefundsOut: summary.cashRefundsOut,
+    cashExpensesOut: summary.cashExpensesOut,
+    cashSupplierPaymentsOut: summary.cashSupplierPaymentsOut,
+    expectedClosingBalance: summary.expectedClosingBalance,
+    status: 'open',
+    notes: params.notes?.trim() || existingForDate?.notes,
+    openedBy: existingForDate?.openedBy || actor.name,
+    openedAt: existingForDate?.openedAt || now,
+  }
+  await repositories.cashDrawers.upsert(session)
+  await logActivity(
+    'Accountant',
+    existingForDate ? 'Updated Open Cash Drawer' : 'Opened Cash Drawer',
+    `${session.drawerDate} — Opening Float ৳ ${session.openingBalance.toFixed(2)}`
+  )
+  return session
+}
+
+export async function closeCashDrawer(params: {
+  drawerId: string
+  countedClosingBalance: number
+  notes?: string
+}): Promise<CashDrawerSession> {
+  const [drawer, payments, expenses, actor] = await Promise.all([
+    repositories.cashDrawers.getById(params.drawerId),
+    repositories.payments.getAll(),
+    repositories.expenses.getAll(),
+    getActiveActor(),
+  ])
+  if (!drawer) throw new Error('Cash drawer session not found.')
+  if (drawer.status === 'closed') throw new Error(`Cash drawer for ${drawer.drawerDate} is already closed.`)
+
+  const summary = calculateDailyCashDrawerSummary({
+    drawerDate: drawer.drawerDate,
+    openingBalance: drawer.openingBalance,
+    manualCashIn: drawer.manualCashIn,
+    manualCashOut: drawer.manualCashOut,
+    countedClosingBalance: params.countedClosingBalance,
+    payments,
+    expenses,
+  })
+
+  const now = new Date().toISOString()
+  await db.cashDrawers.update(drawer.id, {
+    cashSalesIn: summary.cashSalesIn,
+    cashRefundsOut: summary.cashRefundsOut,
+    cashExpensesOut: summary.cashExpensesOut,
+    cashSupplierPaymentsOut: summary.cashSupplierPaymentsOut,
+    expectedClosingBalance: summary.expectedClosingBalance,
+    countedClosingBalance: summary.countedClosingBalance,
+    variance: summary.variance,
+    status: 'closed',
+    notes: params.notes?.trim() || drawer.notes,
+    closedBy: actor.name,
+    closedAt: now,
+  })
+  await logActivity(
+    'Accountant',
+    'Closed Cash Drawer',
+    `${drawer.drawerDate} — Expected ৳ ${summary.expectedClosingBalance.toFixed(2)}, Counted ৳ ${(summary.countedClosingBalance ?? 0).toFixed(2)}, Variance ৳ ${(summary.variance ?? 0).toFixed(2)}`
+  )
+  return (await repositories.cashDrawers.getById(drawer.id))!
+}
+
+export async function saveFixedAsset(input: {
+  id?: string
+  assetCode?: string
+  name: string
+  category: string
+  purchaseDate: string
+  purchaseCost: number
+  salvageValue?: number
+  usefulLifeYears?: number
+  accumulatedDepreciation?: number
+  notes?: string
+}): Promise<FixedAsset> {
+  const name = input.name.trim()
+  if (!name) throw new Error('Asset name is required.')
+  const purchaseCost = roundBdt(Math.max(0, Number(input.purchaseCost) || 0))
+  const salvageValue = roundBdt(Math.max(0, Math.min(purchaseCost, Number(input.salvageValue) || 0)))
+  const accumulatedDepreciation = roundBdt(
+    Math.max(0, Math.min(purchaseCost - salvageValue, Number(input.accumulatedDepreciation) || 0))
+  )
+  const netBookValue = roundBdt(Math.max(0, purchaseCost - accumulatedDepreciation))
+
+  const existing = input.id ? await repositories.fixedAssets.getById(input.id) : undefined
+  const count = await repositories.fixedAssets.count()
+  const now = new Date().toISOString()
+
+  const asset: FixedAsset = {
+    id: existing?.id || uid('ast'),
+    assetCode:
+      input.assetCode?.trim().toUpperCase() ||
+      existing?.assetCode ||
+      `AST-${String(count + 1).padStart(4, '0')}`,
+    name,
+    category: input.category.trim() || 'Store Equipment',
+    purchaseDate: input.purchaseDate || toLocalDateKey(now),
+    purchaseCost,
+    salvageValue,
+    usefulLifeYears: Math.max(1, Math.floor(Number(input.usefulLifeYears) || 5)),
+    accumulatedDepreciation,
+    netBookValue,
+    status: existing?.status || 'active',
+    notes: input.notes?.trim() || undefined,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  }
+  await repositories.fixedAssets.upsert(asset)
+  await logActivity('Accountant', existing ? 'Updated Fixed Asset' : 'Registered Fixed Asset', `${asset.assetCode} — ${asset.name} (NBV ৳ ${asset.netBookValue.toFixed(2)})`)
+  return asset
+}
+
+export async function disposeFixedAsset(id: string): Promise<void> {
+  const existing = await repositories.fixedAssets.getById(id)
+  if (!existing) return
+  await db.fixedAssets.update(id, { status: 'disposed', updatedAt: new Date().toISOString() })
+  await logActivity('Accountant', 'Disposed Fixed Asset', `${existing.assetCode} — ${existing.name}`)
+}
+
+export async function createFiscalYear(input: {
+  name: string
+  startDate: string
+  endDate: string
+}): Promise<FiscalYear> {
+  const name = input.name.trim()
+  if (!name) throw new Error('Fiscal year name is required.')
+  if (input.endDate < input.startDate) throw new Error('End date must be on or after start date.')
+  const fy: FiscalYear = {
+    id: uid('fy'),
+    name,
+    startDate: input.startDate,
+    endDate: input.endDate,
+    status: 'open',
+    createdAt: new Date().toISOString(),
+  }
+  await repositories.fiscalYears.create(fy)
+  await logActivity('Accountant', 'Created Fiscal Year', `${fy.name} (${fy.startDate} to ${fy.endDate})`)
+  return fy
+}
+
+export async function closeFiscalYear(id: string): Promise<FiscalYear> {
+  const [fy, products, batches, sales, saleItems, customers, suppliers, payments, expenses, fixedAssets, actor] =
+    await Promise.all([
+      repositories.fiscalYears.getById(id),
+      repositories.products.getAll(),
+      repositories.batches.getAll(),
+      repositories.sales.getAll(),
+      repositories.saleItems.getAll(),
+      repositories.customers.getAll(),
+      repositories.suppliers.getAll(),
+      repositories.payments.getAll(),
+      repositories.expenses.getAll(),
+      repositories.fixedAssets.getAll(),
+      getActiveActor(),
+    ])
+  if (!fy) throw new Error('Fiscal year not found.')
+  if (fy.status === 'closed') throw new Error(`Fiscal year "${fy.name}" is already closed.`)
+
+  const bs = calculateSimpleBalanceSheet({
+    products,
+    batches,
+    sales,
+    saleItems,
+    customers,
+    suppliers,
+    payments,
+    expenses,
+    fixedAssets,
+  })
+  const now = new Date().toISOString()
+  await db.fiscalYears.update(fy.id, {
+    status: 'closed',
+    closingNetProfit: bs.netOperatingProfit,
+    closingTotalAssets: bs.totalAssets,
+    closingTotalLiabilities: bs.totalLiabilities,
+    closingTotalEquity: bs.impliedOwnerEquity,
+    closedBy: actor.name,
+    closedAt: now,
+  })
+  await logActivity(
+    'Accountant',
+    'Closed Fiscal Year',
+    `${fy.name} closed — Assets ৳ ${bs.totalAssets.toFixed(2)}, Net Profit ৳ ${bs.netOperatingProfit.toFixed(2)}`
+  )
+  return (await repositories.fiscalYears.getById(fy.id))!
 }
 
 export async function createCategory(data: Omit<Category, 'id' | 'slug' | 'createdAt'>): Promise<Category> {

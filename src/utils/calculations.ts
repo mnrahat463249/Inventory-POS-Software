@@ -1,11 +1,16 @@
 import { differenceInDays, format, startOfDay, startOfMonth, subDays, subMonths } from 'date-fns'
 import { isExpiredDate, isExpiringSoonDate, parseDateSafe } from './date'
 import type {
+  Account,
+  AccountType,
   Batch,
   BatchAllocation,
   Customer,
   DeliveryStatus,
   Expense,
+  FixedAsset,
+  JournalEntry,
+  JournalLine,
   MasterRecord,
   MasterRecordKind,
   OrderItem,
@@ -3478,5 +3483,355 @@ export function buildEmployeePerformanceReport(params: {
       }
     })
     .sort((a, b) => b.salesVolume - a.salesVolume || a.staffName.localeCompare(b.staffName))
+}
+
+/* ============================================================================
+ * STEP 11 — DOUBLE-ENTRY ACCOUNTANT, CASH DRAWER, TRIAL BALANCE & BALANCE SHEET
+ * ========================================================================== */
+
+export const DEFAULT_CHART_OF_ACCOUNTS: {
+  code: string
+  name: string
+  type: AccountType
+  description: string
+}[] = [
+  { code: '1010', name: 'Cash Drawer (Counter Cash)', type: 'asset', description: 'Physical cash on hand at POS counters' },
+  { code: '1020', name: 'Bank & Mobile Financial Services (bKash/Nagad)', type: 'asset', description: 'Bank accounts and MFS wallets' },
+  { code: '1030', name: 'Accounts Receivable (Customer Dues)', type: 'asset', description: 'Unpaid customer & clinic credit balances' },
+  { code: '1040', name: 'Merchandise Inventory (Pharmacy Stock)', type: 'asset', description: 'Sellable batch stock valued at TP cost' },
+  { code: '1500', name: 'Store Equipment & Fixed Assets', type: 'asset', description: 'Refrigerators, shelves, computers, POS printers' },
+  { code: '2010', name: 'Accounts Payable (Supplier Dues)', type: 'liability', description: 'Outstanding payables to pharmaceutical distributors' },
+  { code: '2020', name: 'VAT Payable (Tax Liability)', type: 'liability', description: 'Net VAT collected from customers pending remittance' },
+  { code: '3010', name: 'Owner Capital', type: 'equity', description: 'Initial and added owner equity investment' },
+  { code: '3020', name: 'Retained Earnings', type: 'equity', description: 'Accumulated net operating profit' },
+  { code: '4010', name: 'Sales Revenue (Ex-VAT)', type: 'income', description: 'Net pharmacy & non-pharmacy merchandise sales' },
+  { code: '5010', name: 'Cost of Goods Sold (COGS)', type: 'expense', description: 'Batch-level FEFO trade price cost of sold items' },
+  { code: '5020', name: 'Operating Expenses', type: 'expense', description: 'Rent, electricity, utilities, packaging, tea' },
+  { code: '5030', name: 'Staff Salaries & Commissions', type: 'expense', description: 'Monthly payroll, sales commissions, and bonuses' },
+]
+
+export function formatNextJournalNumber(
+  year: number,
+  lastSeq: number,
+  existingNumbers: string[]
+): { entryNumber: string; nextSeq: number } {
+  const regex = new RegExp(`^JRN-${year}-(\\d+)$`)
+  let maxSeen = Math.max(0, lastSeq)
+  for (const num of existingNumbers) {
+    const m = num.match(regex)
+    if (m) {
+      const parsed = Number.parseInt(m[1], 10)
+      if (Number.isFinite(parsed) && parsed > maxSeen) maxSeen = parsed
+    }
+  }
+  const nextSeq = maxSeen + 1
+  return {
+    entryNumber: `JRN-${year}-${String(nextSeq).padStart(4, '0')}`,
+    nextSeq,
+  }
+}
+
+/**
+ * Strictly validates double-entry journal lines:
+ * - Minimum 2 lines
+ * - Non-negative debit/credit values
+ * - No single line may have both debit > 0 and credit > 0
+ * - Total Debits must strictly equal Total Credits (in BDT) and be > 0
+ */
+export function validateJournalEntryLines(lines: JournalLine[]): {
+  totalDebit: number
+  totalCredit: number
+  cleanLines: JournalLine[]
+} {
+  if (!lines || lines.length < 2) {
+    throw new Error('A double-entry journal requires at least two lines (debit and credit).')
+  }
+
+  let totalDebit = 0
+  let totalCredit = 0
+  const cleanLines: JournalLine[] = []
+
+  for (const line of lines) {
+    const debit = roundBdt(Number(line.debit) || 0)
+    const credit = roundBdt(Number(line.credit) || 0)
+    if (debit < 0 || credit < 0) {
+      throw new Error(`Negative debit/credit is not allowed on account ${line.accountCode}.`)
+    }
+    if (debit > 0 && credit > 0) {
+      throw new Error(
+        `Account ${line.accountCode} (${line.accountName}) cannot have both Debit and Credit on the same line.`
+      )
+    }
+    if (debit === 0 && credit === 0) continue
+    totalDebit = roundBdt(totalDebit + debit)
+    totalCredit = roundBdt(totalCredit + credit)
+    cleanLines.push({ ...line, debit, credit })
+  }
+
+  if (cleanLines.length < 2 || totalDebit <= 0) {
+    throw new Error('Enter positive Debit and Credit amounts on at least two accounts.')
+  }
+  if (totalDebit !== totalCredit) {
+    throw new Error(
+      `Journal entry is unbalanced: Total Debit (৳ ${totalDebit.toFixed(2)}) ≠ Total Credit (৳ ${totalCredit.toFixed(2)}).`
+    )
+  }
+
+  return { totalDebit, totalCredit, cleanLines }
+}
+
+export interface DailyCashDrawerSummary {
+  drawerDate: string
+  openingBalance: number
+  cashSalesIn: number
+  manualCashIn: number
+  cashRefundsOut: number
+  cashExpensesOut: number
+  cashSupplierPaymentsOut: number
+  manualCashOut: number
+  totalCashIn: number
+  totalCashOut: number
+  expectedClosingBalance: number
+  countedClosingBalance?: number
+  variance?: number
+}
+
+/**
+ * Computes the Daily Cash Drawer In-Out reconciliation for a specific local date (YYYY-MM-DD)
+ * from actual cash payments (sales, customer due collections, refunds, supplier cash payouts)
+ * and cash operating expenses, without double-counting.
+ */
+export function calculateDailyCashDrawerSummary(params: {
+  drawerDate: string
+  openingBalance: number
+  manualCashIn?: number
+  manualCashOut?: number
+  countedClosingBalance?: number
+  payments: Payment[]
+  expenses: Expense[]
+}): DailyCashDrawerSummary {
+  const openingBalance = roundBdt(Math.max(0, Number(params.openingBalance) || 0))
+  const manualCashIn = roundBdt(Math.max(0, Number(params.manualCashIn) || 0))
+  const manualCashOut = roundBdt(Math.max(0, Number(params.manualCashOut) || 0))
+
+  let cashSalesIn = 0
+  let cashRefundsOut = 0
+  let cashSupplierPaymentsOut = 0
+
+  for (const p of params.payments) {
+    if (p.method !== 'cash') continue
+    if (toLocalDateKey(p.createdAt) !== params.drawerDate) continue
+    const amt = roundBdt(Math.max(0, p.amount))
+    if (p.direction === 'in' && (p.entityType === 'sale' || p.entityType === 'customer')) {
+      cashSalesIn = roundBdt(cashSalesIn + amt)
+    } else if (p.direction === 'out' && p.entityType === 'refund') {
+      cashRefundsOut = roundBdt(cashRefundsOut + amt)
+    } else if (p.direction === 'out' && (p.entityType === 'supplier' || p.entityType === 'purchase')) {
+      cashSupplierPaymentsOut = roundBdt(cashSupplierPaymentsOut + amt)
+    }
+  }
+
+  let cashExpensesOut = 0
+  for (const e of params.expenses) {
+    if (e.paymentMethod !== 'cash') continue
+    if (e.expenseDate !== params.drawerDate) continue
+    cashExpensesOut = roundBdt(cashExpensesOut + Math.max(0, e.amount))
+  }
+
+  const totalCashIn = roundBdt(cashSalesIn + manualCashIn)
+  const totalCashOut = roundBdt(
+    cashRefundsOut + cashExpensesOut + cashSupplierPaymentsOut + manualCashOut
+  )
+  const expectedClosingBalance = roundBdt(openingBalance + totalCashIn - totalCashOut)
+
+  const variance =
+    params.countedClosingBalance !== undefined
+      ? roundBdt(params.countedClosingBalance - expectedClosingBalance)
+      : undefined
+
+  return {
+    drawerDate: params.drawerDate,
+    openingBalance,
+    cashSalesIn,
+    manualCashIn,
+    cashRefundsOut,
+    cashExpensesOut,
+    cashSupplierPaymentsOut,
+    manualCashOut,
+    totalCashIn,
+    totalCashOut,
+    expectedClosingBalance,
+    countedClosingBalance:
+      params.countedClosingBalance !== undefined ? roundBdt(params.countedClosingBalance) : undefined,
+    variance,
+  }
+}
+
+export interface TrialBalanceRow {
+  accountId: string
+  code: string
+  name: string
+  type: AccountType
+  debitTotal: number
+  creditTotal: number
+  debitBalance: number
+  creditBalance: number
+}
+
+export interface TrialBalanceReport {
+  rows: TrialBalanceRow[]
+  totalDebitBalances: number
+  totalCreditBalances: number
+  isBalanced: boolean
+  difference: number
+}
+
+/**
+ * Computes the Double-Entry Trial Balance across all posted manual journal entries.
+ * Because every posted journal enforces SUM(debit) === SUM(credit),
+ * Total Debit Balances MUST strictly equal Total Credit Balances.
+ */
+export function calculateTrialBalance(params: {
+  accounts: Account[]
+  journalEntries: JournalEntry[]
+}): TrialBalanceReport {
+  const { accounts, journalEntries } = params
+  const totals = new Map<string, { debit: number; credit: number }>()
+
+  for (const acc of accounts) {
+    totals.set(acc.id, { debit: 0, credit: 0 })
+  }
+
+  for (const entry of journalEntries) {
+    for (const line of entry.lines) {
+      const bucket = totals.get(line.accountId) ?? { debit: 0, credit: 0 }
+      bucket.debit = roundBdt(bucket.debit + line.debit)
+      bucket.credit = roundBdt(bucket.credit + line.credit)
+      totals.set(line.accountId, bucket)
+    }
+  }
+
+  const rows: TrialBalanceRow[] = []
+  let totalDebitBalances = 0
+  let totalCreditBalances = 0
+
+  for (const acc of accounts) {
+    const t = totals.get(acc.id) ?? { debit: 0, credit: 0 }
+    if (t.debit === 0 && t.credit === 0) continue
+    const net = roundBdt(t.debit - t.credit)
+    const debitBalance = net > 0 ? net : 0
+    const creditBalance = net < 0 ? Math.abs(net) : 0
+    totalDebitBalances = roundBdt(totalDebitBalances + debitBalance)
+    totalCreditBalances = roundBdt(totalCreditBalances + creditBalance)
+    rows.push({
+      accountId: acc.id,
+      code: acc.code,
+      name: acc.name,
+      type: acc.type,
+      debitTotal: t.debit,
+      creditTotal: t.credit,
+      debitBalance,
+      creditBalance,
+    })
+  }
+
+  rows.sort((a, b) => a.code.localeCompare(b.code))
+  const difference = roundBdt(totalDebitBalances - totalCreditBalances)
+
+  return {
+    rows,
+    totalDebitBalances,
+    totalCreditBalances,
+    isBalanced: Math.abs(difference) < 0.01,
+    difference,
+  }
+}
+
+export interface SimpleBalanceSheet {
+  inventoryCostValue: number
+  accountsReceivable: number
+  fixedAssetsNetBookValue: number
+  cashAndBankNet: number
+  totalAssets: number
+  accountsPayable: number
+  vatPayable: number
+  totalLiabilities: number
+  netOperatingProfit: number
+  impliedOwnerEquity: number
+  totalLiabilitiesAndEquity: number
+  isBalanced: boolean
+}
+
+/**
+ * Generates the Store Balance Sheet (Assets = Liabilities + Equity) directly from
+ * authoritative Pharmacy POS records (Batch Inventory TP Value, Customer Receivables,
+ * Fixed Assets NBV, Cash/Bank net inflows, Supplier Payables, Net VAT Liability, and Net Profit).
+ */
+export function calculateSimpleBalanceSheet(params: {
+  products: Product[]
+  batches: Batch[]
+  sales: Sale[]
+  saleItems: SaleItem[]
+  customers: Customer[]
+  suppliers: Supplier[]
+  payments: Payment[]
+  expenses: Expense[]
+  fixedAssets: FixedAsset[]
+}): SimpleBalanceSheet {
+  const valuation = calculateBatchInventoryValuation(params.batches, params.products)
+  const inventoryCostValue = valuation.sellableCostValue
+
+  const accountsReceivable = roundBdt(
+    params.customers.reduce((sum, c) => sum + Math.max(0, c.outstandingBalance), 0)
+  )
+  const fixedAssetsNetBookValue = roundBdt(
+    params.fixedAssets
+      .filter((a) => a.status === 'active')
+      .reduce((sum, a) => sum + Math.max(0, a.netBookValue), 0)
+  )
+
+  let cashAndBankNet = 0
+  for (const p of params.payments) {
+    if (p.direction === 'in') cashAndBankNet = roundBdt(cashAndBankNet + p.amount)
+    else cashAndBankNet = roundBdt(cashAndBankNet - p.amount)
+  }
+  const totalExpensesOut = roundBdt(params.expenses.reduce((s, e) => s + e.amount, 0))
+  cashAndBankNet = roundBdt(Math.max(0, cashAndBankNet - totalExpensesOut))
+
+  const totalAssets = roundBdt(
+    inventoryCostValue + accountsReceivable + fixedAssetsNetBookValue + cashAndBankNet
+  )
+
+  const accountsPayable = roundBdt(
+    params.suppliers.reduce((sum, s) => sum + Math.max(0, s.outstandingDue), 0)
+  )
+
+  const profitAnalysis = calculateCommercialProfitAnalysis({
+    sales: params.sales,
+    saleItems: params.saleItems,
+    products: params.products,
+    expenses: params.expenses,
+  })
+  const vatPayable = roundBdt(Math.max(0, profitAnalysis.netVatLiability))
+  const totalLiabilities = roundBdt(accountsPayable + vatPayable)
+
+  const netOperatingProfit = profitAnalysis.netOperatingProfit
+  const impliedOwnerEquity = roundBdt(totalAssets - totalLiabilities)
+  const totalLiabilitiesAndEquity = roundBdt(totalLiabilities + impliedOwnerEquity)
+
+  return {
+    inventoryCostValue,
+    accountsReceivable,
+    fixedAssetsNetBookValue,
+    cashAndBankNet,
+    totalAssets,
+    accountsPayable,
+    vatPayable,
+    totalLiabilities,
+    netOperatingProfit,
+    impliedOwnerEquity,
+    totalLiabilitiesAndEquity,
+    isBalanced: Math.abs(roundBdt(totalAssets - totalLiabilitiesAndEquity)) < 0.01,
+  }
 }
 

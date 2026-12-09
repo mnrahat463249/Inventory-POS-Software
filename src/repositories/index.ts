@@ -1,17 +1,22 @@
 import type { EntityTable } from 'dexie'
 import { db } from '@/database/db'
 import type {
+  Account,
   ActivityLog,
   AppSettings,
   Batch,
   Brand,
+  CashDrawerSession,
   Category,
   Customer,
   Doctor,
   DraftSale,
   Expense,
   ExpenseCategory,
+  FiscalYear,
+  FixedAsset,
   GoodsReceivedNote,
+  JournalEntry,
   LoyaltyTransaction,
   MasterRecord,
   NotificationItem,
@@ -120,6 +125,11 @@ export const repositories = {
   masterRecords: new DexieRepository<MasterRecord>(db.masterRecords),
   staffAttendance: new DexieRepository<StaffAttendance>(db.staffAttendance),
   payrollRecords: new DexieRepository<PayrollRecord>(db.payrollRecords),
+  accounts: new DexieRepository<Account>(db.accounts),
+  journalEntries: new DexieRepository<JournalEntry>(db.journalEntries),
+  cashDrawers: new DexieRepository<CashDrawerSession>(db.cashDrawers),
+  fixedAssets: new DexieRepository<FixedAsset>(db.fixedAssets),
+  fiscalYears: new DexieRepository<FiscalYear>(db.fiscalYears),
 }
 
 export { db }

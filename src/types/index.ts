@@ -782,6 +782,98 @@ export interface PayrollRecord {
   updatedAt: string
 }
 
+export type AccountType = 'asset' | 'liability' | 'equity' | 'income' | 'expense'
+
+export interface Account {
+  id: string
+  code: string
+  name: string
+  type: AccountType
+  openingBalance: number
+  description?: string
+  isActive: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface JournalLine {
+  accountId: string
+  accountCode: string
+  accountName: string
+  debit: number
+  credit: number
+  memo?: string
+}
+
+export interface JournalEntry {
+  id: string
+  entryNumber: string
+  entryDate: string // YYYY-MM-DD
+  description: string
+  referenceNo?: string
+  lines: JournalLine[]
+  totalDebit: number
+  totalCredit: number
+  status: 'posted' | 'reversed'
+  reversedByEntryId?: string
+  reversesEntryId?: string
+  createdBy: string
+  createdAt: string
+}
+
+export interface CashDrawerSession {
+  id: string
+  drawerDate: string // YYYY-MM-DD
+  openingBalance: number
+  manualCashIn: number
+  manualCashOut: number
+  cashSalesIn: number
+  cashRefundsOut: number
+  cashExpensesOut: number
+  cashSupplierPaymentsOut: number
+  expectedClosingBalance: number
+  countedClosingBalance?: number
+  variance?: number
+  status: 'open' | 'closed'
+  notes?: string
+  openedBy: string
+  openedAt: string
+  closedBy?: string
+  closedAt?: string
+}
+
+export interface FixedAsset {
+  id: string
+  assetCode: string
+  name: string
+  category: string
+  purchaseDate: string
+  purchaseCost: number
+  salvageValue: number
+  usefulLifeYears: number
+  accumulatedDepreciation: number
+  netBookValue: number
+  status: 'active' | 'disposed'
+  notes?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface FiscalYear {
+  id: string
+  name: string
+  startDate: string
+  endDate: string
+  status: 'open' | 'closed'
+  closingNetProfit?: number
+  closingTotalAssets?: number
+  closingTotalLiabilities?: number
+  closingTotalEquity?: number
+  closedBy?: string
+  closedAt?: string
+  createdAt: string
+}
+
 export interface ActivityLog {
   id: string
   staffId: string
@@ -843,6 +935,7 @@ export interface AppSettings {
     lastSnapshotSeq?: number
     lastOrderSeq?: number
     lastPayrollSeq?: number
+    lastJournalSeq?: number
   }
   updatedAt: string
 }
