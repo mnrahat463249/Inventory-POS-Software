@@ -713,11 +713,73 @@ export interface StaffMember {
   email: string
   phone: string
   role: StaffRole
+  designation?: string
+  baseSalary?: number
+  commissionRatePct?: number
+  weeklyOffDays?: string[]
+  defaultShift?: string
   status: 'active' | 'inactive'
   permissions: PermissionKey[]
   pinCode?: string
   joinedAt: string
   lastActiveAt?: string
+}
+
+export type MasterRecordKind = 'unit_type' | 'counter' | 'designation' | 'company'
+
+export interface MasterRecord {
+  id: string
+  kind: MasterRecordKind
+  name: string
+  code?: string
+  description?: string
+  isActive: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export type AttendanceStatus = 'present' | 'absent' | 'leave' | 'weekend_off' | 'half_day'
+
+export interface StaffAttendance {
+  id: string
+  staffId: string
+  staffName: string
+  date: string // YYYY-MM-DD
+  status: AttendanceStatus
+  shift?: string
+  notes?: string
+  recordedBy: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface PayrollRecord {
+  id: string
+  payrollNumber: string
+  staffId: string
+  staffName: string
+  staffRole: StaffRole
+  designation?: string
+  monthKey: string // YYYY-MM
+  baseSalary: number
+  commissionRatePct: number
+  salesVolume: number
+  commissionAmount: number
+  bonusAmount: number
+  deductions: number
+  netPayable: number
+  presentDays: number
+  absentDays: number
+  leaveDays: number
+  weekendOffDays: number
+  status: 'draft' | 'paid'
+  paymentMethod?: Exclude<PaymentMethod, 'split'>
+  expenseId?: string
+  notes?: string
+  paidAt?: string
+  processedBy: string
+  createdAt: string
+  updatedAt: string
 }
 
 export interface ActivityLog {
@@ -780,6 +842,7 @@ export interface AppSettings {
     lastPaymentSeq?: number
     lastSnapshotSeq?: number
     lastOrderSeq?: number
+    lastPayrollSeq?: number
   }
   updatedAt: string
 }

@@ -6,8 +6,11 @@ import type {
   Customer,
   DeliveryStatus,
   Expense,
+  MasterRecord,
+  MasterRecordKind,
   OrderItem,
   Payment,
+  PayrollRecord,
   Prescription,
   Product,
   ProductClassification,
@@ -17,6 +20,8 @@ import type {
   ReturnRecord,
   Sale,
   SaleItem,
+  StaffAttendance,
+  StaffMember,
   StockMovement,
   StockSnapshot,
   StockSnapshotItem,
@@ -3269,5 +3274,209 @@ export function buildItemSalesVelocityAudit(params: {
 
   rows.sort((a, b) => b.unitsSold30d - a.unitsSold30d || a.productName.localeCompare(b.productName))
   return rows
+}
+
+/* ============================================================================
+ * STEP 10 — MASTER SETUP CONFIGURATION & EMPLOYEE HR / PAYROLL ENGINE
+ * ========================================================================== */
+
+export const DEFAULT_SETUP_MASTERS: Record<
+  MasterRecordKind,
+  { name: string; code: string; description: string }[]
+> = {
+  unit_type: [
+    { name: 'Tablet', code: 'TAB', description: 'Individual oral tablet' },
+    { name: 'Strip', code: 'STR', description: 'Blister strip (e.g. 10 tablets)' },
+    { name: 'Box', code: 'BOX', description: 'Retail medicine box' },
+    { name: 'Bottle', code: 'BTL', description: 'Syrup, suspension, or drops bottle' },
+    { name: 'Vial', code: 'VIAL', description: 'Injectable vial / ampoule' },
+    { name: 'Tube', code: 'TUB', description: 'Cream, gel, or ointment tube' },
+    { name: 'Piece', code: 'PCS', description: 'Single surgical / OTC item' },
+  ],
+  counter: FIVE_COUNTERS.map((c) => ({
+    name: c.name,
+    code: c.id,
+    description: 'Configured POS checkout counter',
+  })),
+  designation: [
+    { name: 'Chief Pharmacist', code: 'CPH', description: 'Licensed pharmacy head' },
+    { name: 'Registered Pharmacist', code: 'RPH', description: 'Dispensing pharmacist' },
+    { name: 'Store Manager', code: 'MGR', description: 'Operations & inventory manager' },
+    { name: 'Senior Cashier', code: 'CSH', description: 'POS counter billing staff' },
+    { name: 'Inventory Officer', code: 'INV', description: 'Purchasing & batch stock controller' },
+    { name: 'Delivery Rider', code: 'DLV', description: 'Home & institutional delivery staff' },
+  ],
+  company: [
+    { name: 'Square Pharmaceuticals PLC', code: 'SQR', description: 'Pharmaceutical manufacturer' },
+    { name: 'Incepta Pharmaceuticals Ltd.', code: 'INC', description: 'Pharmaceutical manufacturer' },
+    { name: 'Beximco Pharmaceuticals Ltd.', code: 'BEX', description: 'Pharmaceutical manufacturer' },
+    { name: 'Renata PLC', code: 'REN', description: 'Pharmaceutical manufacturer' },
+    { name: 'Healthcare Pharmaceuticals Ltd.', code: 'HPL', description: 'Pharmaceutical manufacturer' },
+    { name: 'ACME Laboratories Ltd.', code: 'ACM', description: 'Pharmaceutical manufacturer' },
+  ],
+}
+
+export function resolveActiveCounters(
+  masterRecords: MasterRecord[]
+): { id: string; name: string }[] {
+  const custom = masterRecords
+    .filter((r) => r.kind === 'counter' && r.isActive)
+    .map((r) => ({ id: r.code || r.id, name: r.name }))
+  return custom.length > 0 ? custom : FIVE_COUNTERS.map((c) => ({ id: c.id, name: c.name }))
+}
+
+export function formatNextPayrollNumber(
+  year: number,
+  lastSeq: number,
+  existingNumbers: string[]
+): { payrollNumber: string; nextSeq: number } {
+  const regex = new RegExp(`^PAYR-${year}-(\\d+)$`)
+  let maxSeen = Math.max(0, lastSeq)
+  for (const num of existingNumbers) {
+    const m = num.match(regex)
+    if (m) {
+      const parsed = Number.parseInt(m[1], 10)
+      if (Number.isFinite(parsed) && parsed > maxSeen) maxSeen = parsed
+    }
+  }
+  const nextSeq = maxSeen + 1
+  return {
+    payrollNumber: `PAYR-${year}-${String(nextSeq).padStart(4, '0')}`,
+    nextSeq,
+  }
+}
+
+export interface ComputedEmployeePayroll {
+  staffId: string
+  staffName: string
+  monthKey: string
+  baseSalary: number
+  commissionRatePct: number
+  invoiceCount: number
+  salesVolume: number
+  commissionAmount: number
+  bonusAmount: number
+  deductions: number
+  netPayable: number
+  presentDays: number
+  absentDays: number
+  leaveDays: number
+  weekendOffDays: number
+}
+
+/**
+ * Calculates an employee's monthly salary, sales commission (based on actual
+ * non-cancelled net POS sales by that cashier in the selected month), bonus,
+ * deductions, and attendance counts.
+ */
+export function calculateEmployeeMonthlyPayroll(params: {
+  staff: StaffMember
+  sales: Sale[]
+  attendance: StaffAttendance[]
+  monthKey: string // YYYY-MM
+  bonusAmount?: number
+  deductions?: number
+}): ComputedEmployeePayroll {
+  const { staff, sales, attendance, monthKey } = params
+  const baseSalary = roundBdt(Math.max(0, Number(staff.baseSalary) || 0))
+  const commissionRatePct = Math.max(0, Math.min(100, Number(staff.commissionRatePct) || 0))
+  const bonusAmount = roundBdt(Math.max(0, Number(params.bonusAmount) || 0))
+  const deductions = roundBdt(Math.max(0, Number(params.deductions) || 0))
+
+  const staffMonthSales = sales.filter(
+    (s) =>
+      s.cashierId === staff.id &&
+      s.status !== 'cancelled' &&
+      toLocalDateKey(s.createdAt).slice(0, 7) === monthKey
+  )
+
+  let salesVolume = 0
+  for (const s of staffMonthSales) {
+    const netSale = roundBdt(Math.max(0, s.grandTotal - (s.returnedTotal ?? 0)))
+    salesVolume = roundBdt(salesVolume + netSale)
+  }
+
+  const commissionAmount = roundBdt((salesVolume * commissionRatePct) / 100)
+  const netPayable = roundBdt(
+    Math.max(0, baseSalary + commissionAmount + bonusAmount - deductions)
+  )
+
+  const monthAtt = attendance.filter(
+    (a) => a.staffId === staff.id && a.date.slice(0, 7) === monthKey
+  )
+  let presentDays = 0
+  let absentDays = 0
+  let leaveDays = 0
+  let weekendOffDays = 0
+  for (const a of monthAtt) {
+    if (a.status === 'present') presentDays += 1
+    else if (a.status === 'half_day') presentDays += 0.5
+    else if (a.status === 'absent') absentDays += 1
+    else if (a.status === 'leave') leaveDays += 1
+    else if (a.status === 'weekend_off') weekendOffDays += 1
+  }
+
+  return {
+    staffId: staff.id,
+    staffName: staff.name,
+    monthKey,
+    baseSalary,
+    commissionRatePct,
+    invoiceCount: staffMonthSales.length,
+    salesVolume,
+    commissionAmount,
+    bonusAmount,
+    deductions,
+    netPayable,
+    presentDays,
+    absentDays,
+    leaveDays,
+    weekendOffDays,
+  }
+}
+
+export interface EmployeePerformanceRow extends ComputedEmployeePayroll {
+  role: StaffMember['role']
+  designation: string
+  weeklyOffDays: string[]
+  defaultShift: string
+  payrollStatus: 'unprocessed' | 'draft' | 'paid'
+  payrollRecord?: PayrollRecord
+}
+
+export function buildEmployeePerformanceReport(params: {
+  staff: StaffMember[]
+  sales: Sale[]
+  attendance: StaffAttendance[]
+  payrolls: PayrollRecord[]
+  monthKey: string
+}): EmployeePerformanceRow[] {
+  const { staff, sales, attendance, payrolls, monthKey } = params
+  return staff
+    .map((m) => {
+      const existingPayroll = payrolls.find(
+        (p) => p.staffId === m.id && p.monthKey === monthKey
+      )
+      const calc = calculateEmployeeMonthlyPayroll({
+        staff: m,
+        sales,
+        attendance,
+        monthKey,
+        bonusAmount: existingPayroll?.bonusAmount ?? 0,
+        deductions: existingPayroll?.deductions ?? 0,
+      })
+      return {
+        ...calc,
+        role: m.role,
+        designation: m.designation || m.role,
+        weeklyOffDays: m.weeklyOffDays ?? ['Friday'],
+        defaultShift: m.defaultShift || 'Full Day (9 AM - 9 PM)',
+        payrollStatus: (existingPayroll
+          ? existingPayroll.status
+          : 'unprocessed') as EmployeePerformanceRow['payrollStatus'],
+        payrollRecord: existingPayroll,
+      }
+    })
+    .sort((a, b) => b.salesVolume - a.salesVolume || a.staffName.localeCompare(b.staffName))
 }
 

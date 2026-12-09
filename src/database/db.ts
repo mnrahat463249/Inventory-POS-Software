@@ -12,10 +12,12 @@ import type {
   ExpenseCategory,
   GoodsReceivedNote,
   LoyaltyTransaction,
+  MasterRecord,
   NotificationItem,
   Order,
   Patient,
   Payment,
+  PayrollRecord,
   Prescription,
   Product,
   Purchase,
@@ -24,6 +26,7 @@ import type {
   ReturnRecord,
   Sale,
   SaleItem,
+  StaffAttendance,
   StaffMember,
   StockMovement,
   StockSnapshot,
@@ -59,6 +62,9 @@ export class DemoPharmacyDatabase extends Dexie {
   stockSnapshots!: EntityTable<StockSnapshot, 'id'>
   orders!: EntityTable<Order, 'id'>
   loyaltyTransactions!: EntityTable<LoyaltyTransaction, 'id'>
+  masterRecords!: EntityTable<MasterRecord, 'id'>
+  staffAttendance!: EntityTable<StaffAttendance, 'id'>
+  payrollRecords!: EntityTable<PayrollRecord, 'id'>
 
   constructor() {
     super('DemoPharmacyManagementDB')
@@ -236,6 +242,44 @@ export class DemoPharmacyDatabase extends Dexie {
       stockSnapshots: 'id, snapshotNumber, snapshotDate, createdAt',
       orders: 'id, orderNumber, customerId, orderType, status, expectedDate, createdAt',
       loyaltyTransactions: 'id, customerId, referenceId, type, createdAt',
+    })
+
+    // Version 6 (Additive only): Adds Master SetUp records, Staff Attendance, and Monthly Payroll
+    this.version(6).stores({
+      products: 'id, sku, barcode, categoryId, brand, status, expiryDate, name',
+      categories: 'id, name, slug',
+      brands: 'id, name',
+      batches: 'id, productId, batchNumber, expiryDate, status, purchaseId',
+      stockMovements: 'id, productId, batchId, type, referenceId, createdAt',
+      sales:
+        'id, invoiceNumber, customerId, patientId, prescriptionId, doctorId, paymentStatus, paymentMethod, status, createdAt',
+      saleItems: 'id, saleId, productId',
+      draftSales: 'id, updatedAt',
+      purchases:
+        'id, purchaseNumber, supplierId, paymentStatus, stockReceived, purchaseDate, createdAt',
+      purchaseItems: 'id, purchaseId, productId',
+      customers: 'id, customerCode, name, phone, customerType, status, isDefaultWalkIn',
+      patients: 'id, patientCode, name, linkedCustomerId, phone, status',
+      doctors: 'id, doctorCode, name, specialization, phone, status',
+      prescriptions:
+        'id, prescriptionCode, patientId, customerId, doctorId, prescriptionDate, referenceNumber',
+      suppliers: 'id, name, phone',
+      payments: 'id, paymentNumber, entityType, entityId, referenceId, direction, method, createdAt',
+      expenses: 'id, expenseNumber, categoryId, expenseDate, createdAt',
+      expenseCategories: 'id, name',
+      returns: 'id, returnNumber, returnType, referenceId, partyId, createdAt',
+      notifications: 'id, type, severity, read, createdAt',
+      staff: 'id, email, role, status',
+      activityLogs: 'id, staffId, module, createdAt',
+      settings: 'id',
+      requiredItems: 'id, productId, status, source, productType, manufacturer, createdAt',
+      goodsReceivedNotes: 'id, grnNumber, purchaseId, purchaseNumber, supplierId, receivedDate, createdAt',
+      stockSnapshots: 'id, snapshotNumber, snapshotDate, createdAt',
+      orders: 'id, orderNumber, customerId, orderType, status, expectedDate, createdAt',
+      loyaltyTransactions: 'id, customerId, referenceId, type, createdAt',
+      masterRecords: 'id, kind, name, code, isActive, createdAt',
+      staffAttendance: 'id, staffId, date, status, createdAt',
+      payrollRecords: 'id, payrollNumber, staffId, monthKey, status, paidAt, createdAt',
     })
   }
 }

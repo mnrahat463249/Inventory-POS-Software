@@ -1,7 +1,17 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
-import { CheckCircle2, Edit, Plus, Shield, Trash2, UserCheck } from 'lucide-react'
+import {
+  Banknote,
+  CalendarDays,
+  CheckCircle2,
+  Download,
+  Edit,
+  Plus,
+  Shield,
+  Trash2,
+  UserCheck,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import {
   Badge,
@@ -16,15 +26,38 @@ import {
 } from '@/components/common/ui'
 import { ROLE_PERMISSIONS } from '@/database/seed'
 import { staffSchema, type StaffFormValues } from '@/schemas'
-import { useActiveStaff, useActivityLogs, useStaff } from '@/hooks/useData'
+import {
+  useActiveStaff,
+  useActivityLogs,
+  useMasterRecords,
+  usePayrollRecords,
+  useSales,
+  useStaff,
+  useStaffAttendance,
+} from '@/hooks/useData'
 import {
   createStaffMember,
   deleteStaffMember,
+  disburseEmployeePayroll,
+  generateEmployeePayroll,
+  recordStaffAttendance,
   switchActiveStaff,
   updateStaffMember,
 } from '@/services/pharmacyService'
+import { buildEmployeePerformanceReport, toLocalDateKey } from '@/utils/calculations'
+import { formatCurrency } from '@/utils/currency'
 import { formatDateTime } from '@/utils/date'
-import type { PermissionKey, StaffMember, StaffRole } from '@/types'
+import { exportToCsv } from '@/utils/export'
+import type {
+  AttendanceStatus,
+  PaymentMethod,
+  PayrollRecord,
+  PermissionKey,
+  StaffMember,
+  StaffRole,
+} from '@/types'
+
+const WEEKDAYS = ['Saturday', 'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']
 
 const ALL_ROLES: StaffRole[] = [
   'Super Admin',
@@ -58,13 +91,53 @@ const ALL_PERMISSIONS: { key: PermissionKey; label: string }[] = [
 export function StaffPage() {
   const staff = useStaff()
   const logs = useActivityLogs()
+  const sales = useSales()
+  const attendance = useStaffAttendance()
+  const payrolls = usePayrollRecords()
+  const designations = useMasterRecords('designation')
   const { activeStaff } = useActiveStaff()
 
-  const [tab, setTab] = useState<'staff' | 'permissions' | 'logs'>('staff')
+  const todayDate = toLocalDateKey(new Date().toISOString())
+  const currentMonth = todayDate.slice(0, 7)
+
+  const [tab, setTab] = useState<'staff' | 'attendance' | 'payroll' | 'report' | 'permissions' | 'logs'>('staff')
+  const [attDate, setAttDate] = useState(todayDate)
+  const [payrollMonth, setPayrollMonth] = useState(currentMonth)
+  const [bonusMap, setBonusMap] = useState<Record<string, string>>({})
+  const [deductMap, setDeductMap] = useState<Record<string, string>>({})
+  const [disbursing, setDisbursing] = useState<PayrollRecord | null>(null)
+  const [disburseMethod, setDisburseMethod] = useState<Exclude<PaymentMethod, 'split'>>('cash')
+  const [postToExpense, setPostToExpense] = useState(true)
+
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<StaffMember | null>(null)
   const [selectedPermissions, setSelectedPermissions] = useState<PermissionKey[]>([])
+  const [designation, setDesignation] = useState('')
+  const [baseSalary, setBaseSalary] = useState('18000')
+  const [commissionRatePct, setCommissionRatePct] = useState('1')
+  const [weeklyOffDays, setWeeklyOffDays] = useState<string[]>(['Friday'])
+  const [defaultShift, setDefaultShift] = useState('Full Day (9 AM - 9 PM)')
   const [deleting, setDeleting] = useState<StaffMember | null>(null)
+
+  const employeeReport = useMemo(
+    () =>
+      buildEmployeePerformanceReport({
+        staff,
+        sales,
+        attendance,
+        payrolls,
+        monthKey: payrollMonth,
+      }),
+    [staff, sales, attendance, payrolls, payrollMonth]
+  )
+
+  const dayAttendanceMap = useMemo(() => {
+    const map = new Map<string, AttendanceStatus>()
+    for (const a of attendance) {
+      if (a.date === attDate) map.set(a.staffId, a.status)
+    }
+    return map
+  }, [attendance, attDate])
 
   const {
     register,
@@ -79,6 +152,11 @@ export function StaffPage() {
     setEditing(null)
     reset({ name: '', email: '', phone: '', role: 'Cashier', status: 'active' })
     setSelectedPermissions(ROLE_PERMISSIONS.Cashier)
+    setDesignation('Senior Cashier')
+    setBaseSalary('18000')
+    setCommissionRatePct('1')
+    setWeeklyOffDays(['Friday'])
+    setDefaultShift('Full Day (9 AM - 9 PM)')
     setFormOpen(true)
   }
 
@@ -86,17 +164,30 @@ export function StaffPage() {
     setEditing(m)
     reset({ name: m.name, email: m.email, phone: m.phone, role: m.role, status: m.status })
     setSelectedPermissions(m.permissions)
+    setDesignation(m.designation || m.role)
+    setBaseSalary(String(m.baseSalary ?? 18000))
+    setCommissionRatePct(String(m.commissionRatePct ?? 0))
+    setWeeklyOffDays(m.weeklyOffDays ?? ['Friday'])
+    setDefaultShift(m.defaultShift || 'Full Day (9 AM - 9 PM)')
     setFormOpen(true)
   }
 
   const onSubmit = async (values: StaffFormValues) => {
+    const hrFields = {
+      designation: designation.trim() || values.role,
+      baseSalary: Math.max(0, Number(baseSalary) || 0),
+      commissionRatePct: Math.max(0, Math.min(100, Number(commissionRatePct) || 0)),
+      weeklyOffDays,
+      defaultShift: defaultShift.trim() || 'Full Day (9 AM - 9 PM)',
+    }
     try {
       if (editing) {
-        await updateStaffMember(editing.id, { ...values, permissions: selectedPermissions })
+        await updateStaffMember(editing.id, { ...values, ...hrFields, permissions: selectedPermissions })
         toast.success(`Updated staff member "${values.name}"`)
       } else {
         await createStaffMember({
           ...values,
+          ...hrFields,
           permissions: selectedPermissions,
         })
         toast.success(`Added staff member "${values.name}"`)
@@ -146,10 +237,13 @@ export function StaffPage() {
         </span>
       </Card>
 
-      <div className="flex gap-1.5 border-b border-[#E5EAF0] pb-2">
+      <div className="flex flex-wrap gap-1.5 border-b border-[#E5EAF0] pb-2">
         {(
           [
             ['staff', `Staff Directory (${staff.length})`],
+            ['attendance', 'Attendance & Weekend Roster'],
+            ['payroll', 'Monthly Salary & Commission'],
+            ['report', 'Employee Report'],
             ['permissions', 'Role Permission Matrix'],
             ['logs', `Activity Logs (${logs.length})`],
           ] as const
@@ -185,7 +279,8 @@ export function StaffPage() {
                     {m.email} • {m.phone}
                   </div>
                   <div className="text-[11px] text-[#7B8494] mt-1">
-                    Permissions: {m.permissions.length} assigned • Status: {m.status}
+                    {m.designation || m.role} • Salary: {formatCurrency(m.baseSalary ?? 0)} • Comm:{' '}
+                    {m.commissionRatePct ?? 0}% • Off: {(m.weeklyOffDays ?? ['Friday']).join(', ')}
                   </div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
@@ -218,6 +313,319 @@ export function StaffPage() {
               </Card>
             )
           })}
+        </div>
+      )}
+
+      {tab === 'attendance' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5EAF0] bg-white p-3">
+            <div className="flex items-center gap-2 text-xs">
+              <CalendarDays className="h-4 w-4 text-[#328CC6]" />
+              <span className="font-bold text-[#202B3C]">Daily Attendance &amp; Weekend Roster</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Label className="mb-0 text-xs">Attendance Date:</Label>
+              <Input
+                type="date"
+                value={attDate}
+                onChange={(e) => setAttDate(e.target.value)}
+                className="w-40 h-8"
+              />
+            </div>
+          </div>
+          <Card className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
+                <tr>
+                  <th className="p-2.5 font-semibold">Employee</th>
+                  <th className="p-2.5 font-semibold">Shift &amp; Weekly Off</th>
+                  <th className="p-2.5 font-semibold">Status ({attDate})</th>
+                  <th className="p-2.5 font-semibold text-right">Mark Attendance</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F1F5F9]">
+                {staff.map((m) => {
+                  const status = dayAttendanceMap.get(m.id)
+                  return (
+                    <tr key={m.id}>
+                      <td className="p-2.5">
+                        <div className="font-semibold text-[#202B3C]">{m.name}</div>
+                        <div className="text-[10px] text-[#7B8494]">{m.designation || m.role}</div>
+                      </td>
+                      <td className="p-2.5">
+                        <div>{m.defaultShift || 'Full Day (9 AM - 9 PM)'}</div>
+                        <div className="text-[10px] text-[#7B8494]">
+                          Weekend Off: {(m.weeklyOffDays ?? ['Friday']).join(', ')}
+                        </div>
+                      </td>
+                      <td className="p-2.5">
+                        {status ? (
+                          <Badge
+                            variant={
+                              status === 'present'
+                                ? 'success'
+                                : status === 'absent'
+                                  ? 'danger'
+                                  : status === 'weekend_off'
+                                    ? 'primary'
+                                    : 'warning'
+                            }
+                          >
+                            {status.replace('_', ' ').toUpperCase()}
+                          </Badge>
+                        ) : (
+                          <span className="text-[#7B8494]">Unmarked</span>
+                        )}
+                      </td>
+                      <td className="p-2.5 text-right">
+                        <div className="flex items-center justify-end gap-1 flex-wrap">
+                          {(
+                            [
+                              ['present', 'Present'],
+                              ['half_day', 'Half'],
+                              ['leave', 'Leave'],
+                              ['weekend_off', 'Weekend Off'],
+                              ['absent', 'Absent'],
+                            ] as [AttendanceStatus, string][]
+                          ).map(([st, lbl]) => (
+                            <Button
+                              key={st}
+                              size="sm"
+                              variant={status === st ? 'primary' : 'secondary'}
+                              onClick={async () => {
+                                await recordStaffAttendance({
+                                  staffId: m.id,
+                                  date: attDate,
+                                  status: st,
+                                })
+                                toast.success(`${m.name} marked ${lbl} for ${attDate}`)
+                              }}
+                            >
+                              {lbl}
+                            </Button>
+                          ))}
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </Card>
+        </div>
+      )}
+
+      {tab === 'payroll' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5EAF0] bg-white p-3">
+            <div className="flex items-center gap-2 text-xs">
+              <Banknote className="h-4 w-4 text-[#299D50]" />
+              <span className="font-bold text-[#202B3C]">Monthly Salary, Sales Commission &amp; Bonus</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Label className="mb-0 text-xs">Payroll Month:</Label>
+              <Input
+                type="month"
+                value={payrollMonth}
+                onChange={(e) => setPayrollMonth(e.target.value)}
+                className="w-40 h-8"
+              />
+            </div>
+          </div>
+          <Card className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
+                <tr>
+                  <th className="p-2.5 font-semibold">Employee</th>
+                  <th className="p-2.5 font-semibold text-right">Base Salary</th>
+                  <th className="p-2.5 font-semibold text-right">POS Sales ({payrollMonth})</th>
+                  <th className="p-2.5 font-semibold text-right">Commission</th>
+                  <th className="p-2.5 font-semibold text-right">Bonus (BDT)</th>
+                  <th className="p-2.5 font-semibold text-right">Deductions</th>
+                  <th className="p-2.5 font-semibold text-right">Net Payable</th>
+                  <th className="p-2.5 font-semibold">Status</th>
+                  <th className="p-2.5 font-semibold text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F1F5F9]">
+                {employeeReport.map((row) => {
+                  const isPaid = row.payrollStatus === 'paid'
+                  const bonusVal =
+                    bonusMap[row.staffId] !== undefined
+                      ? Number(bonusMap[row.staffId]) || 0
+                      : row.bonusAmount
+                  const deductVal =
+                    deductMap[row.staffId] !== undefined
+                      ? Number(deductMap[row.staffId]) || 0
+                      : row.deductions
+                  const liveNet = Math.max(
+                    0,
+                    row.baseSalary + row.commissionAmount + bonusVal - deductVal
+                  )
+                  return (
+                    <tr key={row.staffId}>
+                      <td className="p-2.5">
+                        <div className="font-semibold text-[#202B3C]">{row.staffName}</div>
+                        <div className="text-[10px] text-[#7B8494]">
+                          {row.designation} • P:{row.presentDays} A:{row.absentDays} Off:{row.weekendOffDays}
+                        </div>
+                      </td>
+                      <td className="p-2.5 text-right">{formatCurrency(row.baseSalary)}</td>
+                      <td className="p-2.5 text-right">
+                        {formatCurrency(row.salesVolume)}
+                        <div className="text-[10px] text-[#7B8494]">{row.invoiceCount} inv</div>
+                      </td>
+                      <td className="p-2.5 text-right text-[#328CC6] font-semibold">
+                        {formatCurrency(row.commissionAmount)} ({row.commissionRatePct}%)
+                      </td>
+                      <td className="p-2.5 text-right">
+                        <Input
+                          type="number"
+                          min="0"
+                          disabled={isPaid}
+                          value={bonusMap[row.staffId] ?? String(row.bonusAmount)}
+                          onChange={(e) =>
+                            setBonusMap((prev) => ({ ...prev, [row.staffId]: e.target.value }))
+                          }
+                          className="w-20 h-7 text-right ml-auto"
+                        />
+                      </td>
+                      <td className="p-2.5 text-right">
+                        <Input
+                          type="number"
+                          min="0"
+                          disabled={isPaid}
+                          value={deductMap[row.staffId] ?? String(row.deductions)}
+                          onChange={(e) =>
+                            setDeductMap((prev) => ({ ...prev, [row.staffId]: e.target.value }))
+                          }
+                          className="w-20 h-7 text-right ml-auto"
+                        />
+                      </td>
+                      <td className="p-2.5 text-right font-bold text-[#202B3C]">
+                        {formatCurrency(isPaid ? row.netPayable : liveNet)}
+                      </td>
+                      <td className="p-2.5">
+                        {isPaid ? (
+                          <Badge variant="success">Paid ({row.payrollRecord?.payrollNumber})</Badge>
+                        ) : row.payrollStatus === 'draft' ? (
+                          <Badge variant="warning">Draft ({row.payrollRecord?.payrollNumber})</Badge>
+                        ) : (
+                          <Badge variant="default">Unprocessed</Badge>
+                        )}
+                      </td>
+                      <td className="p-2.5 text-right">
+                        {!isPaid && (
+                          <div className="flex items-center justify-end gap-1">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={async () => {
+                                try {
+                                  const pr = await generateEmployeePayroll({
+                                    staffId: row.staffId,
+                                    monthKey: payrollMonth,
+                                    bonusAmount: bonusVal,
+                                    deductions: deductVal,
+                                  })
+                                  toast.success(`Generated ${pr.payrollNumber} (${formatCurrency(pr.netPayable)})`)
+                                } catch (err) {
+                                  toast.error(err instanceof Error ? err.message : 'Payroll generation failed')
+                                }
+                              }}
+                            >
+                              Generate
+                            </Button>
+                            {row.payrollRecord && (
+                              <Button
+                                size="sm"
+                                onClick={() => {
+                                  setDisbursing(row.payrollRecord!)
+                                  setDisburseMethod('cash')
+                                  setPostToExpense(true)
+                                }}
+                              >
+                                Pay Salary
+                              </Button>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </Card>
+        </div>
+      )}
+
+      {tab === 'report' && (
+        <div className="space-y-3">
+          <div className="flex justify-between items-center">
+            <div className="text-xs text-[#5A6577]">
+              Performance &amp; Attendance Summary for <strong>{payrollMonth}</strong>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() =>
+                exportToCsv(
+                  employeeReport.map((r) => ({
+                    Employee: r.staffName,
+                    Designation: r.designation,
+                    Month: r.monthKey,
+                    Invoices: r.invoiceCount,
+                    NetSalesBDT: r.salesVolume,
+                    BaseSalaryBDT: r.baseSalary,
+                    CommissionBDT: r.commissionAmount,
+                    BonusBDT: r.bonusAmount,
+                    NetPayableBDT: r.netPayable,
+                    PresentDays: r.presentDays,
+                    AbsentDays: r.absentDays,
+                    WeekendOff: r.weekendOffDays,
+                    PayrollStatus: r.payrollStatus,
+                  })),
+                  `employee-report-${payrollMonth}.csv`
+                )
+              }
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export Employee Report CSV
+            </Button>
+          </div>
+          <Card className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
+                <tr>
+                  <th className="p-2.5 font-semibold">Employee</th>
+                  <th className="p-2.5 font-semibold text-right">Invoices</th>
+                  <th className="p-2.5 font-semibold text-right">Net Sales Volume</th>
+                  <th className="p-2.5 font-semibold text-right">Commission Earned</th>
+                  <th className="p-2.5 font-semibold text-right">Present / Absent / Leave</th>
+                  <th className="p-2.5 font-semibold text-right">Net Payroll</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F1F5F9]">
+                {employeeReport.map((r) => (
+                  <tr key={r.staffId}>
+                    <td className="p-2.5 font-semibold">{r.staffName}</td>
+                    <td className="p-2.5 text-right">{r.invoiceCount}</td>
+                    <td className="p-2.5 text-right font-bold text-[#328CC6]">
+                      {formatCurrency(r.salesVolume)}
+                    </td>
+                    <td className="p-2.5 text-right text-[#299D50] font-semibold">
+                      {formatCurrency(r.commissionAmount)}
+                    </td>
+                    <td className="p-2.5 text-right">
+                      {r.presentDays} / {r.absentDays} / {r.leaveDays}
+                    </td>
+                    <td className="p-2.5 text-right font-bold">{formatCurrency(r.netPayable)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Card>
         </div>
       )}
 
@@ -346,6 +754,84 @@ export function StaffPage() {
             </div>
           </div>
 
+          <div className="grid grid-cols-3 gap-3 border-t border-[#E5EAF0] pt-3">
+            <div>
+              <Label>Designation</Label>
+              {designations.length > 0 ? (
+                <Select value={designation} onChange={(e) => setDesignation(e.target.value)}>
+                  {designations.map((d) => (
+                    <option key={d.id} value={d.name}>
+                      {d.name}
+                    </option>
+                  ))}
+                </Select>
+              ) : (
+                <Input
+                  value={designation}
+                  onChange={(e) => setDesignation(e.target.value)}
+                  placeholder="e.g. Registered Pharmacist"
+                />
+              )}
+            </div>
+            <div>
+              <Label>Base Salary (BDT)</Label>
+              <Input
+                type="number"
+                min="0"
+                value={baseSalary}
+                onChange={(e) => setBaseSalary(e.target.value)}
+              />
+            </div>
+            <div>
+              <Label>Sales Commission (%)</Label>
+              <Input
+                type="number"
+                step="0.1"
+                min="0"
+                max="100"
+                value={commissionRatePct}
+                onChange={(e) => setCommissionRatePct(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <Label>Default Shift</Label>
+              <Input
+                value={defaultShift}
+                onChange={(e) => setDefaultShift(e.target.value)}
+                placeholder="e.g. Morning (9 AM - 5 PM)"
+              />
+            </div>
+            <div>
+              <Label>Weekly Days Off</Label>
+              <div className="flex flex-wrap gap-1 mt-1">
+                {WEEKDAYS.map((day) => {
+                  const selected = weeklyOffDays.includes(day)
+                  return (
+                    <button
+                      key={day}
+                      type="button"
+                      onClick={() =>
+                        setWeeklyOffDays((prev) =>
+                          prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day]
+                        )
+                      }
+                      className={`px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
+                        selected
+                          ? 'bg-[#328CC6] text-white'
+                          : 'bg-[#F8FAFC] border border-[#E5EAF0] text-[#5A6577]'
+                      }`}
+                    >
+                      {day.slice(0, 3)}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </div>
+
           <div className="border-t border-[#E5EAF0] pt-3">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-[#202B3C] mb-2">
               <Shield className="h-3.5 w-3.5 text-[#328CC6]" />
@@ -388,6 +874,69 @@ export function StaffPage() {
           }
         }}
       />
+      <Modal
+        open={Boolean(disbursing)}
+        onOpenChange={(o) => !o && setDisbursing(null)}
+        title={`Disburse Salary — ${disbursing?.staffName || ''}`}
+        description={`Payroll ${disbursing?.payrollNumber || ''} (${disbursing?.monthKey || ''})`}
+        maxWidthClass="max-w-sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setDisbursing(null)}>
+              Cancel
+            </Button>
+            <Button
+              onClick={async () => {
+                if (!disbursing) return
+                try {
+                  const paid = await disburseEmployeePayroll({
+                    payrollId: disbursing.id,
+                    paymentMethod: disburseMethod,
+                    postToExpense,
+                  })
+                  toast.success(
+                    `Disbursed ${formatCurrency(paid.netPayable)} to ${paid.staffName}`
+                  )
+                  setDisbursing(null)
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : 'Disbursement failed')
+                }
+              }}
+            >
+              Confirm Salary Payout
+            </Button>
+          </>
+        }
+      >
+        {disbursing && (
+          <div className="space-y-3 text-xs">
+            <div className="rounded border border-[#E5EAF0] bg-[#F8FAFC] p-3 flex justify-between">
+              <span>Net Payable Amount:</span>
+              <strong className="text-[#299D50] text-sm">{formatCurrency(disbursing.netPayable)}</strong>
+            </div>
+            <div>
+              <Label>Payment Method</Label>
+              <Select
+                value={disburseMethod}
+                onChange={(e) => setDisburseMethod(e.target.value as Exclude<PaymentMethod, 'split'>)}
+              >
+                <option value="cash">Cash</option>
+                <option value="bank_transfer">Bank Transfer</option>
+                <option value="bkash">bKash</option>
+                <option value="nagad">Nagad</option>
+              </Select>
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={postToExpense}
+                onChange={(e) => setPostToExpense(e.target.checked)}
+              />
+              <span>Automatically record salary payout under Store Expenses</span>
+            </label>
+          </div>
+        )}
+      </Modal>
     </div>
   )
 }

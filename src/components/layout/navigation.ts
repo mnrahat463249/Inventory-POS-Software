@@ -39,6 +39,7 @@ export const SIDEBAR_NAV_ITEMS: NavItem[] = [
   { to: '/products', label: 'Products', icon: Package, group: 'Catalog' },
   { to: '/categories', label: 'Categories', icon: FolderTree, group: 'Catalog' },
   { to: '/brands', label: 'Brands', icon: Award, group: 'Catalog' },
+  { to: '/setup', label: 'Master SetUp', icon: Settings, group: 'Catalog' },
 
   { to: '/inventory', label: 'Inventory', icon: Boxes, group: 'Inventory' },
   { to: '/inventory/adjustments', label: 'Stock Adjustments', icon: SlidersHorizontal, group: 'Inventory' },

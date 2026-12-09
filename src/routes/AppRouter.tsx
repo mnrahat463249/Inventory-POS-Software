@@ -5,6 +5,7 @@ import { DashboardPage } from '@/pages/Dashboard/DashboardPage'
 import { ProductsPage } from '@/pages/Products/ProductsPage'
 import { CategoriesPage } from '@/pages/Categories/CategoriesPage'
 import { BrandsPage } from '@/pages/Brands/BrandsPage'
+import { SetupMastersPage } from '@/pages/Setup/SetupMastersPage'
 import { InventoryPage } from '@/pages/Inventory/InventoryPage'
 import { StockAdjustmentsPage } from '@/pages/Inventory/StockAdjustmentsPage'
 import { BatchesPage } from '@/pages/Batches/BatchesPage'
@@ -39,6 +40,7 @@ export function AppRouter() {
           <Route path="/products" element={<ProductsPage />} />
           <Route path="/categories" element={<CategoriesPage />} />
           <Route path="/brands" element={<BrandsPage />} />
+          <Route path="/setup" element={<SetupMastersPage />} />
           <Route path="/inventory" element={<InventoryPage />} />
           <Route path="/inventory/adjustments" element={<StockAdjustmentsPage />} />
           <Route path="/inventory/batches" element={<BatchesPage />} />

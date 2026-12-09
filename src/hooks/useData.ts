@@ -209,6 +209,42 @@ export function useLoyaltyTransactions(customerId?: string) {
   )
 }
 
+export function useMasterRecords(kind?: string) {
+  return (
+    useLiveQuery(
+      () =>
+        kind
+          ? db.masterRecords.where('kind').equals(kind).toArray()
+          : db.masterRecords.orderBy('createdAt').toArray(),
+      [kind]
+    ) ?? []
+  )
+}
+
+export function useStaffAttendance(date?: string) {
+  return (
+    useLiveQuery(
+      () =>
+        date
+          ? db.staffAttendance.where('date').equals(date).toArray()
+          : db.staffAttendance.orderBy('date').reverse().toArray(),
+      [date]
+    ) ?? []
+  )
+}
+
+export function usePayrollRecords(monthKey?: string) {
+  return (
+    useLiveQuery(
+      () =>
+        monthKey
+          ? db.payrollRecords.where('monthKey').equals(monthKey).toArray()
+          : db.payrollRecords.orderBy('createdAt').reverse().toArray(),
+      [monthKey]
+    ) ?? []
+  )
+}
+
 export function useActiveStaff() {
   const settings = useSettings()
   const staff = useStaff()

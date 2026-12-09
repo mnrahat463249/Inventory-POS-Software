@@ -13,10 +13,12 @@ import type {
   ExpenseCategory,
   GoodsReceivedNote,
   LoyaltyTransaction,
+  MasterRecord,
   NotificationItem,
   Order,
   Patient,
   Payment,
+  PayrollRecord,
   Prescription,
   Product,
   Purchase,
@@ -25,6 +27,7 @@ import type {
   ReturnRecord,
   Sale,
   SaleItem,
+  StaffAttendance,
   StaffMember,
   StockMovement,
   StockSnapshot,
@@ -114,6 +117,9 @@ export const repositories = {
   stockSnapshots: new DexieRepository<StockSnapshot>(db.stockSnapshots),
   orders: new DexieRepository<Order>(db.orders),
   loyaltyTransactions: new DexieRepository<LoyaltyTransaction>(db.loyaltyTransactions),
+  masterRecords: new DexieRepository<MasterRecord>(db.masterRecords),
+  staffAttendance: new DexieRepository<StaffAttendance>(db.staffAttendance),
+  payrollRecords: new DexieRepository<PayrollRecord>(db.payrollRecords),
 }
 
 export { db }

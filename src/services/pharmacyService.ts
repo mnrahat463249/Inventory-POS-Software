@@ -3,15 +3,18 @@ import {
   allocateFefoBatches,
   buildLasaAuditPayload,
   buildStockPositionSummary,
+  calculateEmployeeMonthlyPayroll,
   calculateLoyaltyPointsEarned,
   calculateOrderTotals,
   calculateReturnLineBreakdown,
   calculateSaleTotals,
   calculateWeightedBatchUnitCost,
   computeMultiBatchRestockPlan,
+  DEFAULT_SETUP_MASTERS,
   findMatchingBatch,
   formatNextGrnNumber,
   formatNextOrderNumber,
+  formatNextPayrollNumber,
   formatNextSnapshotNumber,
   getPurchaseItemProgress,
   isProductDeleted,
@@ -29,6 +32,7 @@ import { createMedicineSvg } from '@/utils/image'
 import type {
   ActivityLog,
   AppSettings,
+  AttendanceStatus,
   Batch,
   BatchAllocation,
   Brand,
@@ -43,6 +47,8 @@ import type {
   GoodsReceivedNote,
   GrnLineItem,
   LoyaltyTransaction,
+  MasterRecord,
+  MasterRecordKind,
   NotificationItem,
   Order,
   OrderItem,
@@ -51,6 +57,7 @@ import type {
   Patient,
   Payment,
   PaymentMethod,
+  PayrollRecord,
   Prescription,
   Product,
   ProductClassification,
@@ -62,6 +69,7 @@ import type {
   Sale,
   SaleItem,
   SplitPaymentEntry,
+  StaffAttendance,
   StaffMember,
   StaffRole,
   StockMovement,
@@ -3115,6 +3123,287 @@ export async function adjustCustomerLoyaltyPoints(params: {
     `${txn.customerName}: ${txn.points > 0 ? '+' : ''}${txn.points} pts (${txn.type}) -> Balance: ${txn.balanceAfter}`
   )
   return txn
+}
+
+/* ============================================================================
+ * STEP 10 — MASTER SETUP CONFIGURATION & EMPLOYEE HR / PAYROLL SERVICES
+ * ========================================================================== */
+
+export async function seedDefaultMasterRecords(kind?: MasterRecordKind): Promise<number> {
+  const kinds: MasterRecordKind[] = kind
+    ? [kind]
+    : ['unit_type', 'counter', 'designation', 'company']
+  const now = new Date().toISOString()
+  let inserted = 0
+
+  for (const k of kinds) {
+    const existing = await db.masterRecords.where('kind').equals(k).count()
+    if (existing > 0) continue
+    const defaults = DEFAULT_SETUP_MASTERS[k]
+    const records: MasterRecord[] = defaults.map((d) => ({
+      id: uid(`m_${k}`),
+      kind: k,
+      name: d.name,
+      code: d.code,
+      description: d.description,
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    }))
+    await db.masterRecords.bulkAdd(records)
+    inserted += records.length
+  }
+
+  if (inserted > 0) {
+    await logActivity('SetUp', 'Loaded Default Master Records', `Added ${inserted} default master record(s)`)
+  }
+  return inserted
+}
+
+export async function saveMasterRecord(input: {
+  id?: string
+  kind: MasterRecordKind
+  name: string
+  code?: string
+  description?: string
+  isActive?: boolean
+}): Promise<MasterRecord> {
+  const cleanName = input.name.trim()
+  if (!cleanName) throw new Error('Master record name is required.')
+  const now = new Date().toISOString()
+
+  const sameKind = await db.masterRecords.where('kind').equals(input.kind).toArray()
+  const dup = sameKind.find(
+    (r) => r.id !== input.id && r.name.trim().toLowerCase() === cleanName.toLowerCase()
+  )
+  if (dup) {
+    throw new Error(`"${cleanName}" already exists under ${input.kind.replace('_', ' ')}.`)
+  }
+
+  const existing = input.id ? await repositories.masterRecords.getById(input.id) : undefined
+  const record: MasterRecord = {
+    id: existing?.id || uid(`m_${input.kind}`),
+    kind: input.kind,
+    name: cleanName,
+    code: input.code?.trim().toUpperCase() || existing?.code,
+    description: input.description?.trim() || undefined,
+    isActive: input.isActive ?? existing?.isActive ?? true,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  }
+  await repositories.masterRecords.upsert(record)
+  await logActivity(
+    'SetUp',
+    existing ? 'Updated Master Record' : 'Created Master Record',
+    `${record.kind}: ${record.name}${record.code ? ` (${record.code})` : ''}`
+  )
+  return record
+}
+
+export async function deleteMasterRecord(id: string): Promise<void> {
+  const existing = await repositories.masterRecords.getById(id)
+  if (!existing) return
+  await repositories.masterRecords.delete(id)
+  await logActivity('SetUp', 'Deleted Master Record', `${existing.kind}: ${existing.name}`)
+}
+
+export async function recordStaffAttendance(params: {
+  staffId: string
+  date: string
+  status: AttendanceStatus
+  shift?: string
+  notes?: string
+}): Promise<StaffAttendance> {
+  const [member, actor] = await Promise.all([
+    repositories.staff.getById(params.staffId),
+    getActiveActor(),
+  ])
+  if (!member) throw new Error('Staff member not found.')
+  const now = new Date().toISOString()
+
+  // Upsert by staffId + date so there is strictly one attendance entry per staff per day
+  const existingList = await db.staffAttendance.where('staffId').equals(member.id).toArray()
+  const existing = existingList.find((a) => a.date === params.date)
+
+  const record: StaffAttendance = {
+    id: existing?.id || uid('att'),
+    staffId: member.id,
+    staffName: member.name,
+    date: params.date,
+    status: params.status,
+    shift: params.shift?.trim() || member.defaultShift || 'Full Day (9 AM - 9 PM)',
+    notes: params.notes?.trim() || undefined,
+    recordedBy: actor.name,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  }
+  await repositories.staffAttendance.upsert(record)
+  await logActivity(
+    'HR',
+    'Recorded Attendance',
+    `${member.name} (${params.date}): ${params.status.replace('_', ' ')}`
+  )
+  return record
+}
+
+export async function generateEmployeePayroll(params: {
+  staffId: string
+  monthKey: string // YYYY-MM
+  bonusAmount?: number
+  deductions?: number
+  notes?: string
+}): Promise<PayrollRecord> {
+  const [member, sales, attendance, existingPayrolls, actor] = await Promise.all([
+    repositories.staff.getById(params.staffId),
+    repositories.sales.getAll(),
+    repositories.staffAttendance.getAll(),
+    db.payrollRecords.where('monthKey').equals(params.monthKey).toArray(),
+    getActiveActor(),
+  ])
+  if (!member) throw new Error('Staff member not found.')
+
+  const existing = existingPayrolls.find((p) => p.staffId === member.id)
+  if (existing?.status === 'paid') {
+    throw new Error(
+      `Payroll ${existing.payrollNumber} for ${member.name} (${params.monthKey}) has already been disbursed.`
+    )
+  }
+
+  const computed = calculateEmployeeMonthlyPayroll({
+    staff: member,
+    sales,
+    attendance,
+    monthKey: params.monthKey,
+    bonusAmount: params.bonusAmount,
+    deductions: params.deductions,
+  })
+
+  const now = new Date().toISOString()
+  const year = new Date().getFullYear()
+  let saved!: PayrollRecord
+
+  await db.transaction('rw', [db.payrollRecords, db.settings], async () => {
+    let payrollNumber = existing?.payrollNumber
+    if (!payrollNumber) {
+      const [currentSettings, allPayrolls] = await Promise.all([
+        db.settings.get('app_settings'),
+        db.payrollRecords.toArray(),
+      ])
+      const seq = formatNextPayrollNumber(
+        year,
+        currentSettings?.sequences?.lastPayrollSeq ?? 0,
+        allPayrolls.map((p) => p.payrollNumber)
+      )
+      payrollNumber = seq.payrollNumber
+      if (currentSettings) {
+        await db.settings.update('app_settings', {
+          sequences: { ...currentSettings.sequences, lastPayrollSeq: seq.nextSeq },
+          updatedAt: now,
+        })
+      }
+    }
+
+    saved = {
+      id: existing?.id || uid('payr'),
+      payrollNumber,
+      staffId: member.id,
+      staffName: member.name,
+      staffRole: member.role,
+      designation: member.designation || member.role,
+      monthKey: params.monthKey,
+      baseSalary: computed.baseSalary,
+      commissionRatePct: computed.commissionRatePct,
+      salesVolume: computed.salesVolume,
+      commissionAmount: computed.commissionAmount,
+      bonusAmount: computed.bonusAmount,
+      deductions: computed.deductions,
+      netPayable: computed.netPayable,
+      presentDays: computed.presentDays,
+      absentDays: computed.absentDays,
+      leaveDays: computed.leaveDays,
+      weekendOffDays: computed.weekendOffDays,
+      status: 'draft',
+      notes: params.notes?.trim() || existing?.notes,
+      processedBy: actor.name,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    }
+    await db.payrollRecords.put(saved)
+  })
+
+  await logActivity(
+    'HR',
+    'Generated Monthly Payroll',
+    `${saved.payrollNumber} for ${member.name} (${params.monthKey}) — Net ৳ ${saved.netPayable.toFixed(2)}`
+  )
+  return saved
+}
+
+export async function disburseEmployeePayroll(params: {
+  payrollId: string
+  paymentMethod: Exclude<PaymentMethod, 'split'>
+  postToExpense?: boolean
+  notes?: string
+}): Promise<PayrollRecord> {
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+  let updated!: PayrollRecord
+
+  await db.transaction('rw', [db.payrollRecords, db.expenses, db.expenseCategories], async () => {
+    const record = await db.payrollRecords.get(params.payrollId)
+    if (!record) throw new Error('Payroll record not found.')
+    if (record.status === 'paid') {
+      throw new Error(`Payroll ${record.payrollNumber} has already been disbursed.`)
+    }
+
+    let expenseId: string | undefined
+    if (params.postToExpense !== false && record.netPayable > 0) {
+      const cats = await db.expenseCategories.toArray()
+      let salaryCat = cats.find((c) => c.name.toLowerCase().includes('salar'))
+      if (!salaryCat) {
+        salaryCat = {
+          id: uid('expcat'),
+          name: 'Staff Salaries',
+          description: 'Monthly staff salaries, commissions, and bonuses',
+          createdAt: now,
+        }
+        await db.expenseCategories.add(salaryCat)
+      }
+      const expCount = await db.expenses.count()
+      expenseId = uid('exp')
+      await db.expenses.add({
+        id: expenseId,
+        expenseNumber: `EXP-${new Date().getFullYear()}-${String(expCount + 1).padStart(3, '0')}`,
+        categoryId: salaryCat.id,
+        categoryName: salaryCat.name,
+        title: `Salary Disbursement — ${record.staffName} (${record.monthKey})`,
+        amount: record.netPayable,
+        expenseDate: toLocalDateKey(now),
+        paymentMethod: params.paymentMethod,
+        referenceNo: record.payrollNumber,
+        notes: params.notes?.trim() || `Base ৳${record.baseSalary} + Comm ৳${record.commissionAmount} + Bonus ৳${record.bonusAmount}`,
+        createdBy: actor.name,
+        createdAt: now,
+      })
+    }
+
+    await db.payrollRecords.update(record.id, {
+      status: 'paid',
+      paymentMethod: params.paymentMethod,
+      expenseId,
+      notes: params.notes?.trim() || record.notes,
+      paidAt: now,
+      updatedAt: now,
+    })
+    updated = (await db.payrollRecords.get(record.id))!
+  })
+
+  await logActivity(
+    'HR',
+    'Disbursed Staff Salary',
+    `${updated.payrollNumber} — Paid ৳ ${updated.netPayable.toFixed(2)} to ${updated.staffName} (${params.paymentMethod})`
+  )
+  return updated
 }
 
 export async function createCategory(data: Omit<Category, 'id' | 'slug' | 'createdAt'>): Promise<Category> {
