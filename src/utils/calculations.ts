@@ -3835,3 +3835,99 @@ export function calculateSimpleBalanceSheet(params: {
   }
 }
 
+/* ============================================================================
+ * STEP 12 — COMPANY (MANUFACTURER) PERFORMANCE BREAKDOWN
+ * ========================================================================== */
+
+export interface CompanyPerformanceRow {
+  companyName: string
+  distinctProducts: number
+  netUnitsSold: number
+  netSales: number
+  cogs: number
+  grossProfit: number
+  grossMarginPct: number
+}
+
+/**
+ * Aggregates real net sales volume, batch-level COGS, gross profit, and margin %
+ * by pharmaceutical manufacturing company (excluding cancelled invoices and returns).
+ */
+export function calculateCompanyPerformanceBreakdown(params: {
+  sales: Sale[]
+  saleItems: SaleItem[]
+  products: Product[]
+  dateFrom?: string
+  dateTo?: string
+}): CompanyPerformanceRow[] {
+  const { sales, saleItems, products, dateFrom, dateTo } = params
+  const productMap = new Map(products.map((p) => [p.id, p]))
+  const validSales = new Map<string, Sale>()
+
+  for (const s of sales) {
+    if (s.status === 'cancelled') continue
+    const localDate = toLocalDateKey(s.createdAt)
+    if (dateFrom && localDate < dateFrom) continue
+    if (dateTo && localDate > dateTo) continue
+    validSales.set(s.id, s)
+  }
+
+  const companyMap = new Map<
+    string,
+    {
+      companyName: string
+      productIds: Set<string>
+      netUnitsSold: number
+      netSales: number
+      cogs: number
+    }
+  >()
+
+  for (const si of saleItems) {
+    const sale = validSales.get(si.saleId)
+    if (!sale) continue
+    const netQty = Math.max(0, si.quantity - (si.returnedQuantity || 0))
+    if (netQty <= 0) continue
+
+    const prod = productMap.get(si.productId)
+    const companyName = (prod?.manufacturer || prod?.brand || 'Unassigned Company').trim()
+
+    const grossLine = roundBdt(si.quantity * si.unitPrice)
+    const lineAfterItemDisc = roundBdt(Math.max(0, grossLine - (si.discountAmount || 0)))
+    const netRatio = si.quantity > 0 ? netQty / si.quantity : 0
+    const invoiceDiscountShare =
+      sale.subtotal > 0 ? roundBdt((lineAfterItemDisc / sale.subtotal) * sale.discountAmount) : 0
+    const netLineSales = roundBdt(Math.max(0, (lineAfterItemDisc - invoiceDiscountShare) * netRatio))
+    const netCogs = calculateSaleItemNetCogs(si)
+
+    const entry = companyMap.get(companyName) ?? {
+      companyName,
+      productIds: new Set<string>(),
+      netUnitsSold: 0,
+      netSales: 0,
+      cogs: 0,
+    }
+    entry.productIds.add(si.productId)
+    entry.netUnitsSold += netQty
+    entry.netSales = roundBdt(entry.netSales + netLineSales)
+    entry.cogs = roundBdt(entry.cogs + netCogs)
+    companyMap.set(companyName, entry)
+  }
+
+  return Array.from(companyMap.values())
+    .map((c) => {
+      const grossProfit = roundBdt(c.netSales - c.cogs)
+      const grossMarginPct = c.netSales > 0 ? roundBdt((grossProfit / c.netSales) * 100) : 0
+      return {
+        companyName: c.companyName,
+        distinctProducts: c.productIds.size,
+        netUnitsSold: c.netUnitsSold,
+        netSales: c.netSales,
+        cogs: c.cogs,
+        grossProfit,
+        grossMarginPct,
+      }
+    })
+    .sort((a, b) => b.netSales - a.netSales || b.grossProfit - a.grossProfit)
+}
+

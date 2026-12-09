@@ -36,7 +36,9 @@ import {
   useSettings,
 } from '@/hooks/useData'
 import {
+  buildItemSalesVelocityAudit,
   calculateCommercialProfitAnalysis,
+  calculateCompanyPerformanceBreakdown,
   calculateMonthlyFinancialSeries,
   calculateTpMrpComparison,
   isProductDeleted,
@@ -47,7 +49,7 @@ import { printCommercialProfitReport } from '@/utils/printTemplates'
 import type { ProductClassification } from '@/types'
 
 type CommercialPreset = 'today' | 'yesterday' | 'week' | 'month' | 'custom'
-type CommercialTab = 'overview' | 'pharmacy_split' | 'profitability' | 'tp_mrp'
+type CommercialTab = 'overview' | 'pharmacy_split' | 'profitability' | 'company_charts' | 'tp_mrp'
 
 function getCommercialPresetRange(
   preset: Exclude<CommercialPreset, 'custom'>
@@ -86,6 +88,25 @@ export function CommercialProfitPage() {
   const [productIdFilter, setProductIdFilter] = useState('all')
   const [categoryIdFilter, setCategoryIdFilter] = useState('all')
   const [manufacturerFilter, setManufacturerFilter] = useState('all')
+
+  const companyPerformance = useMemo(
+    () =>
+      calculateCompanyPerformanceBreakdown({
+        sales,
+        saleItems,
+        products,
+        dateFrom,
+        dateTo,
+      }),
+    [sales, saleItems, products, dateFrom, dateTo]
+  )
+
+  const slowMovingStock = useMemo(() => {
+    const audit = buildItemSalesVelocityAudit({ products, batches, sales, saleItems })
+    return audit
+      .filter((r) => r.physicalStock > 0 && (r.auditStatus === 'no_recent_sales' || r.auditStatus === 'overstock_slow'))
+      .slice(0, 10)
+  }, [products, batches, sales, saleItems])
 
   const handleSelectPreset = (next: Exclude<CommercialPreset, 'custom'>) => {
     const r = getCommercialPresetRange(next)
@@ -438,6 +459,7 @@ export function CommercialProfitPage() {
             ['overview', 'Trends & Expenses'],
             ['pharmacy_split', 'Pharmacy vs Non-Pharmacy'],
             ['profitability', 'Product & Category Profit'],
+            ['company_charts', 'Company Performance & Top/Slow'],
             ['tp_mrp', 'TP vs MRP Comparison'],
           ] as const
         ).map(([key, label]) => (
@@ -726,6 +748,149 @@ export function CommercialProfitPage() {
               </table>
             </div>
           </Card>
+        </div>
+      )}
+
+      {tab === 'company_charts' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <Card className="p-4">
+              <div className="flex items-center justify-between mb-2">
+                <h3 className="text-sm font-bold text-[#202B3C]">
+                  Company (Manufacturer) Performance Breakdown
+                </h3>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() =>
+                    exportToCsv(
+                      companyPerformance.map((c) => ({
+                        Company: c.companyName,
+                        ProductsSold: c.distinctProducts,
+                        NetUnits: c.netUnitsSold,
+                        NetSalesBDT: c.netSales,
+                        COGS_BDT: c.cogs,
+                        GrossProfitBDT: c.grossProfit,
+                        MarginPct: c.grossMarginPct,
+                      })),
+                      'company-performance-breakdown.csv'
+                    )
+                  }
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  CSV
+                </Button>
+              </div>
+              <div className="h-64">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={companyPerformance.slice(0, 8)}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
+                    <XAxis dataKey="companyName" tick={{ fontSize: 10, fill: '#7B8494' }} />
+                    <YAxis tick={{ fontSize: 11, fill: '#7B8494' }} />
+                    <Tooltip formatter={(val: number) => formatCurrency(val)} />
+                    <Legend wrapperStyle={{ fontSize: 11 }} />
+                    <Bar dataKey="netSales" name="Net Sales" fill="#328CC6" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="grossProfit" name="Gross Profit" fill="#299D50" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </Card>
+
+            <Card className="p-4">
+              <h3 className="text-sm font-bold text-[#202B3C] mb-2">
+                Top-Selling Revenue Earners vs. Slow-Moving Stock Risk
+              </h3>
+              <div className="h-64">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={analysis.bestPerformingProducts.slice(0, 8)}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
+                    <XAxis dataKey="productName" tick={{ fontSize: 10, fill: '#7B8494' }} />
+                    <YAxis tick={{ fontSize: 11, fill: '#7B8494' }} />
+                    <Tooltip formatter={(val: number) => formatCurrency(val)} />
+                    <Legend wrapperStyle={{ fontSize: 11 }} />
+                    <Bar dataKey="netSales" name="Top Revenue" fill="#328CC6" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="grossProfit" name="Gross Profit" fill="#299D50" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </Card>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <Card className="overflow-x-auto">
+              <div className="px-4 py-2.5 border-b border-[#E5EAF0] font-bold text-xs text-[#202B3C]">
+                Pharmaceutical Company Sales &amp; Profit Table ({companyPerformance.length})
+              </div>
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
+                  <tr>
+                    <th className="p-2.5 font-semibold">Company</th>
+                    <th className="p-2.5 font-semibold text-right">Net Units</th>
+                    <th className="p-2.5 font-semibold text-right">Net Sales</th>
+                    <th className="p-2.5 font-semibold text-right">Gross Profit</th>
+                    <th className="p-2.5 font-semibold text-right">Margin %</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {companyPerformance.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="p-5 text-center text-[#7B8494]">
+                        No sales in selected date range.
+                      </td>
+                    </tr>
+                  ) : (
+                    companyPerformance.map((c) => (
+                      <tr key={c.companyName}>
+                        <td className="p-2.5 font-semibold">{c.companyName}</td>
+                        <td className="p-2.5 text-right">{c.netUnitsSold}</td>
+                        <td className="p-2.5 text-right font-semibold text-[#328CC6]">{formatCurrency(c.netSales)}</td>
+                        <td className="p-2.5 text-right font-bold text-[#299D50]">{formatCurrency(c.grossProfit)}</td>
+                        <td className="p-2.5 text-right">{c.grossMarginPct.toFixed(1)}%</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </Card>
+
+            <Card className="overflow-x-auto">
+              <div className="px-4 py-2.5 border-b border-[#E5EAF0] font-bold text-xs text-[#D94B4B]">
+                Slow-Moving Stock at Expiry / Capital Risk ({slowMovingStock.length})
+              </div>
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
+                  <tr>
+                    <th className="p-2.5 font-semibold">Product</th>
+                    <th className="p-2.5 font-semibold text-right">Sellable Stock</th>
+                    <th className="p-2.5 font-semibold text-right">90d Net Sold</th>
+                    <th className="p-2.5 font-semibold">Risk Band</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {slowMovingStock.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="p-5 text-center text-[#7B8494]">
+                        No slow-moving stock alerts detected.
+                      </td>
+                    </tr>
+                  ) : (
+                    slowMovingStock.map((s) => (
+                      <tr key={s.productId}>
+                        <td className="p-2.5 font-semibold">{s.productName}</td>
+                        <td className="p-2.5 text-right">{s.physicalStock} {s.unit}</td>
+                        <td className="p-2.5 text-right">{s.unitsSold90d}</td>
+                        <td className="p-2.5">
+                          <Badge variant="warning">
+                            {s.auditStatus === 'no_recent_sales' ? '90+ Days No Sales' : `Overstock (${s.daysOfCover ?? '—'}d cover)`}
+                          </Badge>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </Card>
+          </div>
         </div>
       )}
 

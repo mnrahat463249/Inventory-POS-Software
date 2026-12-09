@@ -19,6 +19,8 @@ import {
   calculateBatchInventoryValuation,
   calculatePeriodFinancialMetrics,
   calculateSaleItemNetCogs,
+  isProductDeleted,
+  toLocalDateKey,
 } from '@/utils/calculations'
 import { formatCurrency, roundMoney } from '@/utils/currency'
 import { formatDate, formatDateTime, isExpiredDate, isExpiringSoonDate } from '@/utils/date'
@@ -75,18 +77,18 @@ export function ReportsPage() {
   const [dateTo, setDateTo] = useState('')
 
   const inRange = (isoDate: string) => {
-    const d = isoDate.slice(0, 10)
+    const d = isoDate.length === 10 ? isoDate : toLocalDateKey(isoDate)
     if (dateFrom && d < dateFrom) return false
     if (dateTo && d > dateTo) return false
     return true
   }
 
   const filteredSales = useMemo(
-    () => sales.filter((s) => s.status !== 'returned' && inRange(s.createdAt)),
+    () => sales.filter((s) => s.status !== 'cancelled' && s.status !== 'returned' && inRange(s.createdAt)),
     [sales, dateFrom, dateTo]
   )
   const filteredPurchases = useMemo(
-    () => purchases.filter((p) => inRange(p.purchaseDate)),
+    () => purchases.filter((p) => p.status !== 'draft' && inRange(p.purchaseDate)),
     [purchases, dateFrom, dateTo]
   )
   const filteredExpenses = useMemo(
@@ -108,12 +110,15 @@ export function ReportsPage() {
         const sliceLen = activeReport === 'daily_sales' ? 10 : activeReport === 'monthly_sales' ? 7 : 4
         const map = new Map<string, { period: string; invoices: number; subtotal: number; vat: number; total: number; paid: number; due: number }>()
         for (const s of filteredSales) {
-          const key = s.createdAt.slice(0, sliceLen)
+          const key = toLocalDateKey(s.createdAt).slice(0, sliceLen)
           const row = map.get(key) || { period: key, invoices: 0, subtotal: 0, vat: 0, total: 0, paid: 0, due: 0 }
+          const netSub = roundMoney(Math.max(0, s.subtotal - (s.returnedSubtotal ?? 0)))
+          const netVat = roundMoney(Math.max(0, s.vatAmount - (s.returnedVatAmount ?? 0)))
+          const netTotal = roundMoney(Math.max(0, s.grandTotal - (s.returnedTotal ?? 0)))
           row.invoices += 1
-          row.subtotal = roundMoney(row.subtotal + s.subtotal)
-          row.vat = roundMoney(row.vat + s.vatAmount)
-          row.total = roundMoney(row.total + s.grandTotal)
+          row.subtotal = roundMoney(row.subtotal + netSub)
+          row.vat = roundMoney(row.vat + netVat)
+          row.total = roundMoney(row.total + netTotal)
           row.paid = roundMoney(row.paid + s.paidAmount)
           row.due = roundMoney(row.due + s.dueAmount)
           map.set(key, row)
@@ -187,7 +192,7 @@ export function ReportsPage() {
       }
 
       case 'inventory': {
-        const list = products.filter((p) => !p.isService)
+        const list = products.filter((p) => !p.isService && !isProductDeleted(p))
         return {
           columns: ['Product', 'SKU', 'Category', 'Stock', 'Min Stock', 'Primary Batch', 'Expiry', 'Status'],
           rows: list.map((p) => [
@@ -213,7 +218,7 @@ export function ReportsPage() {
       }
 
       case 'stock_valuation': {
-        const list = products.filter((p) => !p.isService)
+        const list = products.filter((p) => !p.isService && !isProductDeleted(p))
         const activeBatchesByProduct = new Map<string, typeof batches>()
         for (const b of batches) {
           if (b.quantity <= 0 || b.status !== 'active' || isExpiredDate(b.expiryDate)) continue

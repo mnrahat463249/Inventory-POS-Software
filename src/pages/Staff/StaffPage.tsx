@@ -101,6 +101,8 @@ export function StaffPage() {
   const currentMonth = todayDate.slice(0, 7)
 
   const [tab, setTab] = useState<'staff' | 'attendance' | 'payroll' | 'report' | 'permissions' | 'logs'>('staff')
+  const [logModuleFilter, setLogModuleFilter] = useState('all')
+  const [logSearch, setLogSearch] = useState('')
   const [attDate, setAttDate] = useState(todayDate)
   const [payrollMonth, setPayrollMonth] = useState(currentMonth)
   const [bonusMap, setBonusMap] = useState<Record<string, string>>({})
@@ -138,6 +140,25 @@ export function StaffPage() {
     }
     return map
   }, [attendance, attDate])
+
+  const logModules = useMemo(
+    () => Array.from(new Set(logs.map((l) => l.module))).sort(),
+    [logs]
+  )
+
+  const filteredLogs = useMemo(() => {
+    const q = logSearch.trim().toLowerCase()
+    return logs.filter((l) => {
+      if (logModuleFilter !== 'all' && l.module !== logModuleFilter) return false
+      if (
+        q &&
+        !`${l.staffName} ${l.module} ${l.action} ${l.details}`.toLowerCase().includes(q)
+      ) {
+        return false
+      }
+      return true
+    })
+  }, [logs, logModuleFilter, logSearch])
 
   const {
     register,
@@ -663,36 +684,83 @@ export function StaffPage() {
       )}
 
       {tab === 'logs' && (
-        <Card className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
-              <tr>
-                <th className="p-2.5 font-semibold">Timestamp</th>
-                <th className="p-2.5 font-semibold">Staff</th>
-                <th className="p-2.5 font-semibold">Module</th>
-                <th className="p-2.5 font-semibold">Action</th>
-                <th className="p-2.5 font-semibold">Details</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#F1F5F9]">
-              {logs.map((log) => (
-                <tr key={log.id}>
-                  <td className="p-2.5 whitespace-nowrap text-[#7B8494]">
-                    {formatDateTime(log.createdAt)}
-                  </td>
-                  <td className="p-2.5 font-medium">
-                    {log.staffName} <span className="text-[#7B8494]">({log.staffRole})</span>
-                  </td>
-                  <td className="p-2.5">
-                    <Badge variant="default">{log.module}</Badge>
-                  </td>
-                  <td className="p-2.5 font-semibold">{log.action}</td>
-                  <td className="p-2.5 text-[#5A6577]">{log.details}</td>
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                value={logSearch}
+                onChange={(e) => setLogSearch(e.target.value)}
+                placeholder="Search audit logs by staff, action, details..."
+                className="w-64 h-8"
+              />
+              <Select
+                aria-label="Filter logs by module"
+                value={logModuleFilter}
+                onChange={(e) => setLogModuleFilter(e.target.value)}
+                className="w-44 h-8"
+              >
+                <option value="all">All Modules ({logs.length})</option>
+                {logModules.map((mod) => (
+                  <option key={mod} value={mod}>
+                    {mod}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() =>
+                exportToCsv(
+                  filteredLogs.map((l) => ({
+                    Timestamp: formatDateTime(l.createdAt),
+                    Staff: l.staffName,
+                    Role: l.staffRole,
+                    Module: l.module,
+                    Action: l.action,
+                    Details: l.details,
+                  })),
+                  'pharmacy-audit-logs.csv'
+                )
+              }
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export Audit CSV ({filteredLogs.length})
+            </Button>
+          </div>
+          <Card className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
+                <tr>
+                  <th className="p-2.5 font-semibold">Timestamp</th>
+                  <th className="p-2.5 font-semibold">Staff</th>
+                  <th className="p-2.5 font-semibold">Module</th>
+                  <th className="p-2.5 font-semibold">Action</th>
+                  <th className="p-2.5 font-semibold">Details</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </Card>
+              </thead>
+              <tbody className="divide-y divide-[#F1F5F9]">
+                {filteredLogs.map((log) => (
+                  <tr key={log.id}>
+                    <td className="p-2.5 whitespace-nowrap text-[#7B8494]">
+                      {formatDateTime(log.createdAt)}
+                    </td>
+                    <td className="p-2.5 font-medium">
+                      {log.staffName} <span className="text-[#7B8494]">({log.staffRole})</span>
+                    </td>
+                    <td className="p-2.5">
+                      <Badge variant={log.module === 'LASA_SAFETY' ? 'danger' : 'default'}>
+                        {log.module}
+                      </Badge>
+                    </td>
+                    <td className="p-2.5 font-semibold">{log.action}</td>
+                    <td className="p-2.5 text-[#5A6577]">{log.details}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Card>
+        </div>
       )}
 
       <Modal
