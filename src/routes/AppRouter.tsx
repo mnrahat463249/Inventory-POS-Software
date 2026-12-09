@@ -9,6 +9,7 @@ import { InventoryPage } from '@/pages/Inventory/InventoryPage'
 import { StockAdjustmentsPage } from '@/pages/Inventory/StockAdjustmentsPage'
 import { BatchesPage } from '@/pages/Batches/BatchesPage'
 import { RequiredItemsPage } from '@/pages/RequiredItems/RequiredItemsPage'
+import { OrdersPage } from '@/pages/Orders/OrdersPage'
 import { PurchasesPage } from '@/pages/Purchases/PurchasesPage'
 import { PurchaseReturnsPage } from '@/pages/Purchases/PurchaseReturnsPage'
 import { SalesPage } from '@/pages/Sales/SalesPage'
@@ -43,6 +44,7 @@ export function AppRouter() {
           <Route path="/inventory/batches" element={<BatchesPage />} />
           <Route path="/required-items" element={<RequiredItemsPage />} />
           <Route path="/batches" element={<Navigate to="/inventory/batches" replace />} />
+          <Route path="/orders" element={<OrdersPage />} />
           <Route path="/purchases" element={<PurchasesPage />} />
           <Route path="/purchases/returns" element={<PurchaseReturnsPage />} />
           <Route path="/sales" element={<SalesPage />} />

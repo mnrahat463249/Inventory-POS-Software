@@ -428,6 +428,7 @@ export interface Customer {
   outstandingBalance: number
   totalPurchases: number
   totalOrders: number
+  loyaltyPoints?: number
   status: 'active' | 'inactive' | 'archived'
   isDefaultWalkIn?: boolean
   notes?: string
@@ -633,6 +634,68 @@ export interface StockSnapshot {
   createdAt: string
 }
 
+export type OrderType = 'wholesale' | 'institutional' | 'advance_prescription'
+
+export type OrderStatus =
+  | 'pending'
+  | 'confirmed'
+  | 'ready'
+  | 'converted_to_sale'
+  | 'cancelled'
+
+export interface OrderItem {
+  id: string
+  productId: string
+  productName: string
+  sku: string
+  unit: string
+  quantity: number
+  unitPrice: number
+  lineTotal: number
+}
+
+export interface Order {
+  id: string
+  orderNumber: string
+  orderType: OrderType
+  customerId: string
+  customerName: string
+  customerPhone?: string
+  patientId?: string
+  patientName?: string
+  prescriptionRef?: string
+  expectedDate: string
+  items: OrderItem[]
+  itemsCount: number
+  subtotal: number
+  discountAmount: number
+  grandTotal: number
+  advancePaid: number
+  balanceDue: number
+  paymentMethod?: Exclude<PaymentMethod, 'split'>
+  status: OrderStatus
+  convertedSaleId?: string
+  convertedInvoiceNumber?: string
+  notes?: string
+  createdBy: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface LoyaltyTransaction {
+  id: string
+  customerId: string
+  customerName: string
+  type: 'earn' | 'redeem' | 'return_reversal' | 'manual_adjust'
+  points: number // positive for earn/add, negative for redeem/reversal
+  balanceAfter: number
+  referenceId?: string
+  referenceNo?: string
+  notes?: string
+  recordedBy: string
+  createdAt: string
+}
+
 export interface NotificationItem {
   id: string
   type: 'low_stock' | 'out_of_stock' | 'expiry_warning' | 'expired' | 'system'
@@ -716,6 +779,7 @@ export interface AppSettings {
     lastReturnSeq?: number
     lastPaymentSeq?: number
     lastSnapshotSeq?: number
+    lastOrderSeq?: number
   }
   updatedAt: string
 }

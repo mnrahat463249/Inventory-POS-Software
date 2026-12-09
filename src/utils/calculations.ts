@@ -3,9 +3,12 @@ import { isExpiredDate, isExpiringSoonDate, parseDateSafe } from './date'
 import type {
   Batch,
   BatchAllocation,
+  Customer,
   DeliveryStatus,
   Expense,
+  OrderItem,
   Payment,
+  Prescription,
   Product,
   ProductClassification,
   Purchase,
@@ -2901,5 +2904,370 @@ export function compareStockSnapshots(
     changedProductsCount,
     rows,
   }
+}
+
+/* ============================================================================
+ * STEP 9 — ORDERS, CUSTOMER BUYING BEHAVIOR & LOYALTY, ITEM-SALES AUDIT
+ * ========================================================================== */
+
+export function formatNextOrderNumber(
+  year: number,
+  lastSeq: number,
+  existingNumbers: string[]
+): { orderNumber: string; nextSeq: number } {
+  const regex = new RegExp(`^ORD-${year}-(\\d+)$`)
+  let maxSeen = Math.max(0, lastSeq)
+  for (const num of existingNumbers) {
+    const m = num.match(regex)
+    if (m) {
+      const parsed = Number.parseInt(m[1], 10)
+      if (Number.isFinite(parsed) && parsed > maxSeen) maxSeen = parsed
+    }
+  }
+  const nextSeq = maxSeen + 1
+  return {
+    orderNumber: `ORD-${year}-${String(nextSeq).padStart(4, '0')}`,
+    nextSeq,
+  }
+}
+
+export function calculateOrderTotals(params: {
+  items: Pick<OrderItem, 'quantity' | 'unitPrice'>[]
+  discountAmount?: number
+  advancePaid?: number
+}): {
+  itemsCount: number
+  subtotal: number
+  discountAmount: number
+  grandTotal: number
+  advancePaid: number
+  balanceDue: number
+} {
+  let itemsCount = 0
+  let subtotal = 0
+  for (const item of params.items) {
+    const qty = Math.max(0, Math.floor(Number(item.quantity) || 0))
+    const price = Math.max(0, Number(item.unitPrice) || 0)
+    itemsCount += qty
+    subtotal = roundBdt(subtotal + qty * price)
+  }
+  const rawDisc = Math.max(0, Number(params.discountAmount) || 0)
+  const discountAmount = roundBdt(Math.min(subtotal, rawDisc))
+  const grandTotal = roundBdt(Math.max(0, subtotal - discountAmount))
+  const rawAdvance = Math.max(0, Number(params.advancePaid) || 0)
+  const advancePaid = roundBdt(Math.min(grandTotal, rawAdvance))
+  const balanceDue = roundBdt(Math.max(0, grandTotal - advancePaid))
+
+  return { itemsCount, subtotal, discountAmount, grandTotal, advancePaid, balanceDue }
+}
+
+/**
+ * Computes loyalty points earned on a completed sale (default: 1 point per BDT 100 net).
+ * Never returns negative points.
+ */
+export function calculateLoyaltyPointsEarned(
+  netGrandTotalBdt: number,
+  bdtPerPoint = 100
+): number {
+  if (!Number.isFinite(netGrandTotalBdt) || netGrandTotalBdt <= 0) return 0
+  if (!Number.isFinite(bdtPerPoint) || bdtPerPoint <= 0) return 0
+  return Math.floor(netGrandTotalBdt / bdtPerPoint)
+}
+
+export interface CustomerMonthlySpendPoint {
+  monthKey: string // YYYY-MM
+  label: string
+  ordersCount: number
+  netSpend: number
+}
+
+export interface CustomerTopProductRow {
+  productId: string
+  productName: string
+  sku: string
+  purchaseCount: number
+  totalNetUnits: number
+  totalNetSpend: number
+  lastPurchasedAt: string
+  daysSinceLastPurchase: number
+  isRecurringRefillDue: boolean
+}
+
+export interface CustomerBuyingBehaviorReport {
+  customerId: string
+  customerName: string
+  totalOrders: number
+  lifetimeNetSpend: number
+  averageBasketValue: number
+  lastPurchaseAt?: string
+  loyaltyPoints: number
+  prescriptionsCount: number
+  monthlySpending: CustomerMonthlySpendPoint[]
+  topProducts: CustomerTopProductRow[]
+  recurringRefillAlerts: CustomerTopProductRow[]
+}
+
+/**
+ * Analyzes a customer's real purchase history (excluding cancelled invoices and accounting for returns)
+ * to produce monthly spending habits, top purchased medicines, and recurring refill reminders.
+ */
+export function calculateCustomerBuyingBehavior(params: {
+  customer: Customer
+  sales: Sale[]
+  saleItems: SaleItem[]
+  prescriptions?: Prescription[]
+  referenceDate?: Date
+  refillThresholdDays?: number
+}): CustomerBuyingBehaviorReport {
+  const {
+    customer,
+    sales,
+    saleItems,
+    prescriptions = [],
+    referenceDate = new Date(),
+    refillThresholdDays = 25,
+  } = params
+
+  const customerSales = sales.filter(
+    (s) => s.customerId === customer.id && s.status !== 'cancelled'
+  )
+  const saleMap = new Map(customerSales.map((s) => [s.id, s]))
+
+  // Build 6-month timeline ending at referenceDate
+  const monthBuckets = new Map<string, CustomerMonthlySpendPoint>()
+  for (let i = 5; i >= 0; i--) {
+    const d = subMonths(startOfMonth(referenceDate), i)
+    const key = format(d, 'yyyy-MM')
+    monthBuckets.set(key, {
+      monthKey: key,
+      label: format(d, 'MMM yyyy'),
+      ordersCount: 0,
+      netSpend: 0,
+    })
+  }
+
+  let lifetimeNetSpend = 0
+  let lastPurchaseAt: string | undefined
+
+  for (const s of customerSales) {
+    const netSaleTotal = roundBdt(Math.max(0, s.grandTotal - (s.returnedTotal ?? 0)))
+    lifetimeNetSpend = roundBdt(lifetimeNetSpend + netSaleTotal)
+    if (!lastPurchaseAt || s.createdAt > lastPurchaseAt) {
+      lastPurchaseAt = s.createdAt
+    }
+    const localKey = toLocalDateKey(s.createdAt).slice(0, 7)
+    const bucket = monthBuckets.get(localKey)
+    if (bucket) {
+      bucket.ordersCount += 1
+      bucket.netSpend = roundBdt(bucket.netSpend + netSaleTotal)
+    }
+  }
+
+  const refDay = startOfDay(referenceDate)
+  const prodAgg = new Map<
+    string,
+    {
+      productId: string
+      productName: string
+      sku: string
+      saleIds: Set<string>
+      totalNetUnits: number
+      totalNetSpend: number
+      lastPurchasedAt: string
+    }
+  >()
+
+  for (const si of saleItems) {
+    const sale = saleMap.get(si.saleId)
+    if (!sale) continue
+    const netQty = Math.max(0, si.quantity - (si.returnedQuantity || 0))
+    if (netQty <= 0) continue
+    const netLineRatio = si.quantity > 0 ? netQty / si.quantity : 0
+    const netLineSpend = roundBdt(si.lineTotal * netLineRatio)
+
+    const existing = prodAgg.get(si.productId)
+    if (existing) {
+      existing.saleIds.add(sale.id)
+      existing.totalNetUnits += netQty
+      existing.totalNetSpend = roundBdt(existing.totalNetSpend + netLineSpend)
+      if (sale.createdAt > existing.lastPurchasedAt) {
+        existing.lastPurchasedAt = sale.createdAt
+      }
+    } else {
+      prodAgg.set(si.productId, {
+        productId: si.productId,
+        productName: si.productName,
+        sku: si.sku,
+        saleIds: new Set([sale.id]),
+        totalNetUnits: netQty,
+        totalNetSpend: netLineSpend,
+        lastPurchasedAt: sale.createdAt,
+      })
+    }
+  }
+
+  const topProducts: CustomerTopProductRow[] = Array.from(prodAgg.values())
+    .map((entry) => {
+      const parsed = parseDateSafe(entry.lastPurchasedAt)
+      const daysSince = parsed ? Math.max(0, differenceInDays(refDay, startOfDay(parsed))) : 0
+      const purchaseCount = entry.saleIds.size
+      // Flag recurring refill when bought >= 2 times and >= refillThresholdDays have elapsed
+      const isRecurringRefillDue = purchaseCount >= 2 && daysSince >= refillThresholdDays
+      return {
+        productId: entry.productId,
+        productName: entry.productName,
+        sku: entry.sku,
+        purchaseCount,
+        totalNetUnits: entry.totalNetUnits,
+        totalNetSpend: entry.totalNetSpend,
+        lastPurchasedAt: entry.lastPurchasedAt,
+        daysSinceLastPurchase: daysSince,
+        isRecurringRefillDue,
+      }
+    })
+    .sort((a, b) => b.totalNetSpend - a.totalNetSpend || b.totalNetUnits - a.totalNetUnits)
+
+  const recurringRefillAlerts = topProducts.filter((p) => p.isRecurringRefillDue)
+  const prescriptionsCount = prescriptions.filter((rx) => rx.customerId === customer.id).length
+
+  return {
+    customerId: customer.id,
+    customerName: customer.name,
+    totalOrders: customerSales.length,
+    lifetimeNetSpend,
+    averageBasketValue:
+      customerSales.length > 0 ? roundBdt(lifetimeNetSpend / customerSales.length) : 0,
+    lastPurchaseAt,
+    loyaltyPoints: Math.max(0, Math.floor(customer.loyaltyPoints ?? 0)),
+    prescriptionsCount,
+    monthlySpending: Array.from(monthBuckets.values()),
+    topProducts,
+    recurringRefillAlerts,
+  }
+}
+
+export type ItemSalesAuditStatus =
+  | 'out_of_stock'
+  | 'fast_depleting'
+  | 'healthy'
+  | 'overstock_slow'
+  | 'no_recent_sales'
+
+export interface ItemSalesVelocityRow {
+  productId: string
+  productName: string
+  sku: string
+  categoryName: string
+  productType: ProductClassification
+  unit: string
+  physicalStock: number
+  minStock: number
+  unitsSold7d: number
+  unitsSold30d: number
+  unitsSold90d: number
+  revenue30d: number
+  avgDailyVelocity: number
+  daysOfCover: number | null // null when velocity is 0
+  auditStatus: ItemSalesAuditStatus
+}
+
+/**
+ * Granular Inventory ItemSales Audit (#16):
+ * Analyzes individual product net sales velocity (7d/30d/90d) against live
+ * authoritative sellable batch stock and estimates Days of Cover.
+ */
+export function buildItemSalesVelocityAudit(params: {
+  products: Product[]
+  batches: Batch[]
+  sales: Sale[]
+  saleItems: SaleItem[]
+  referenceDate?: Date
+}): ItemSalesVelocityRow[] {
+  const { products, batches, sales, saleItems, referenceDate = new Date() } = params
+  const refDay = startOfDay(referenceDate)
+  const cutoff7 = subDays(refDay, 7)
+  const cutoff30 = subDays(refDay, 30)
+  const cutoff90 = subDays(refDay, 90)
+
+  // Authoritative sellable stock per product from active non-expired batches
+  const stockByProduct = new Map<string, number>()
+  for (const b of batches) {
+    if (b.quantity <= 0 || b.status !== 'active' || isExpiredDate(b.expiryDate)) continue
+    stockByProduct.set(b.productId, (stockByProduct.get(b.productId) ?? 0) + b.quantity)
+  }
+
+  const validSales = new Map(
+    sales.filter((s) => s.status !== 'cancelled').map((s) => [s.id, s])
+  )
+
+  const velMap = new Map<
+    string,
+    { u7: number; u30: number; u90: number; rev30: number }
+  >()
+
+  for (const si of saleItems) {
+    const sale = validSales.get(si.saleId)
+    if (!sale) continue
+    const netQty = Math.max(0, si.quantity - (si.returnedQuantity || 0))
+    if (netQty <= 0) continue
+    const saleDate = parseDateSafe(sale.createdAt)
+    if (!saleDate) continue
+    const saleDay = startOfDay(saleDate)
+    if (saleDay < cutoff90) continue
+
+    const entry = velMap.get(si.productId) ?? { u7: 0, u30: 0, u90: 0, rev30: 0 }
+    entry.u90 += netQty
+    if (saleDay >= cutoff30) {
+      entry.u30 += netQty
+      const netRatio = si.quantity > 0 ? netQty / si.quantity : 0
+      entry.rev30 = roundBdt(entry.rev30 + si.lineTotal * netRatio)
+    }
+    if (saleDay >= cutoff7) {
+      entry.u7 += netQty
+    }
+    velMap.set(si.productId, entry)
+  }
+
+  const rows: ItemSalesVelocityRow[] = []
+  for (const p of products) {
+    if (p.isService || isProductDeleted(p)) continue
+    const physicalStock = stockByProduct.get(p.id) ?? 0
+    const vel = velMap.get(p.id) ?? { u7: 0, u30: 0, u90: 0, rev30: 0 }
+    const avgDailyVelocity = roundBdt(vel.u30 / 30)
+    const daysOfCover =
+      avgDailyVelocity > 0 ? Math.round(physicalStock / avgDailyVelocity) : null
+
+    let auditStatus: ItemSalesAuditStatus = 'healthy'
+    if (physicalStock <= 0) {
+      auditStatus = 'out_of_stock'
+    } else if (vel.u30 === 0 && vel.u90 === 0) {
+      auditStatus = 'no_recent_sales'
+    } else if (daysOfCover !== null && daysOfCover <= 14) {
+      auditStatus = 'fast_depleting'
+    } else if (daysOfCover !== null && daysOfCover > 120) {
+      auditStatus = 'overstock_slow'
+    }
+
+    rows.push({
+      productId: p.id,
+      productName: p.name,
+      sku: p.sku,
+      categoryName: p.categoryName,
+      productType: getEffectiveProductType(p),
+      unit: p.unit,
+      physicalStock,
+      minStock: p.minStock,
+      unitsSold7d: vel.u7,
+      unitsSold30d: vel.u30,
+      unitsSold90d: vel.u90,
+      revenue30d: vel.rev30,
+      avgDailyVelocity,
+      daysOfCover,
+      auditStatus,
+    })
+  }
+
+  rows.sort((a, b) => b.unitsSold30d - a.unitsSold30d || a.productName.localeCompare(b.productName))
+  return rows
 }
 

@@ -29,6 +29,8 @@ import { DataTable } from '@/components/common/DataTable'
 import {
   useBatches,
   useProducts,
+  useSaleItems,
+  useSales,
   useSettings,
   useStockMovements,
   useStockSnapshots,
@@ -39,22 +41,26 @@ import {
   recordStockAdjustment,
 } from '@/services/pharmacyService'
 import {
+  buildItemSalesVelocityAudit,
   buildStockPositionSummary,
   calculateBatchInventoryValuation,
   compareStockSnapshots,
   getEffectiveProductType,
   isProductDeleted,
+  type ItemSalesVelocityRow,
 } from '@/utils/calculations'
 import { formatCurrency } from '@/utils/currency'
 import { formatDate, formatDateTime, isExpiredDate, isExpiringSoonDate } from '@/utils/date'
 import { exportToCsv } from '@/utils/export'
 import type { Product, ProductClassification, StockMovement, StockMovementType } from '@/types'
 
-type InventoryTab = 'overview' | 'movements' | 'alerts' | 'valuation' | 'snapshots'
+type InventoryTab = 'overview' | 'movements' | 'alerts' | 'valuation' | 'snapshots' | 'item_sales'
 
 export function InventoryPage() {
   const products = useProducts()
   const batches = useBatches()
+  const sales = useSales()
+  const saleItems = useSaleItems()
   const movements = useStockMovements()
   const snapshots = useStockSnapshots()
   const settings = useSettings()
@@ -98,6 +104,11 @@ export function InventoryPage() {
   const stockPosition = useMemo(
     () => buildStockPositionSummary({ products, batches }),
     [products, batches]
+  )
+
+  const itemSalesAudit = useMemo(
+    () => buildItemSalesVelocityAudit({ products, batches, sales, saleItems }),
+    [products, batches, sales, saleItems]
   )
 
   const comparison = useMemo(() => {
@@ -445,6 +456,7 @@ export function InventoryPage() {
             ],
             ['valuation', 'Stock Valuation'],
             ['snapshots', `Stock Position & Snapshots (${snapshots.length})`],
+            ['item_sales', `ItemSales Velocity & Audit (${itemSalesAudit.length})`],
           ] as [InventoryTab, string][]
         ).map(([key, label]) => (
           <button
@@ -871,6 +883,111 @@ export function InventoryPage() {
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {tab === 'item_sales' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-[#202B3C]">
+                Individual Item Sales Velocity vs. Physical Stock Audit
+              </h3>
+              <p className="text-[11px] text-[#7B8494]">
+                Compares 7d / 30d / 90d net unit sales against live sellable batch stock and estimated Days of Cover.
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() =>
+                exportToCsv(
+                  itemSalesAudit.map((r: ItemSalesVelocityRow) => ({
+                    Product: r.productName,
+                    SKU: r.sku,
+                    Type: r.productType,
+                    PhysicalStock: r.physicalStock,
+                    Sold7d: r.unitsSold7d,
+                    Sold30d: r.unitsSold30d,
+                    Sold90d: r.unitsSold90d,
+                    Revenue30dBDT: r.revenue30d,
+                    AvgDailyVelocity: r.avgDailyVelocity,
+                    DaysOfCover: r.daysOfCover ?? 'N/A',
+                    AuditStatus: r.auditStatus,
+                  })),
+                  'inventory-item-sales-audit.csv'
+                )
+              }
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export ItemSales CSV
+            </Button>
+          </div>
+          <div className="rounded-lg border border-[#E5EAF0] bg-white overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
+                <tr>
+                  <th className="px-3 py-2.5 font-semibold">Product</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Physical Stock</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Sold 7d</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Sold 30d</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Sold 90d</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">30d Net Revenue</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Days of Cover</th>
+                  <th className="px-3 py-2.5 font-semibold">Audit Status</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Adjust Item</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F1F5F9]">
+                {itemSalesAudit.map((r: ItemSalesVelocityRow) => (
+                  <tr key={r.productId}>
+                    <td className="px-3 py-2">
+                      <div className="font-semibold text-[#202B3C]">{r.productName}</div>
+                      <div className="text-[10px] text-[#7B8494]">
+                        {r.sku} • {r.categoryName}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2 text-right font-bold">
+                      {r.physicalStock} {r.unit}
+                    </td>
+                    <td className="px-3 py-2 text-right">{r.unitsSold7d}</td>
+                    <td className="px-3 py-2 text-right font-semibold text-[#328CC6]">
+                      {r.unitsSold30d}
+                    </td>
+                    <td className="px-3 py-2 text-right">{r.unitsSold90d}</td>
+                    <td className="px-3 py-2 text-right font-semibold">
+                      {formatCurrency(r.revenue30d)}
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono">
+                      {r.daysOfCover !== null ? `${r.daysOfCover} d` : '—'}
+                    </td>
+                    <td className="px-3 py-2">
+                      {r.auditStatus === 'out_of_stock' ? (
+                        <Badge variant="danger">Out of Stock</Badge>
+                      ) : r.auditStatus === 'fast_depleting' ? (
+                        <Badge variant="warning">Fast Depleting</Badge>
+                      ) : r.auditStatus === 'overstock_slow' ? (
+                        <Badge variant="default">Overstock / Slow</Badge>
+                      ) : r.auditStatus === 'no_recent_sales' ? (
+                        <Badge variant="default">No 90d Sales</Badge>
+                      ) : (
+                        <Badge variant="success">Healthy</Badge>
+                      )}
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => openAdjustment('adjustment', r.productId)}
+                      >
+                        Adjust Item
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 

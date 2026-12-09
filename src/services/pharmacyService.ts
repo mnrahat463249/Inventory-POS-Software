@@ -3,12 +3,15 @@ import {
   allocateFefoBatches,
   buildLasaAuditPayload,
   buildStockPositionSummary,
+  calculateLoyaltyPointsEarned,
+  calculateOrderTotals,
   calculateReturnLineBreakdown,
   calculateSaleTotals,
   calculateWeightedBatchUnitCost,
   computeMultiBatchRestockPlan,
   findMatchingBatch,
   formatNextGrnNumber,
+  formatNextOrderNumber,
   formatNextSnapshotNumber,
   getPurchaseItemProgress,
   isProductDeleted,
@@ -39,7 +42,12 @@ import type {
   ExpenseCategory,
   GoodsReceivedNote,
   GrnLineItem,
+  LoyaltyTransaction,
   NotificationItem,
+  Order,
+  OrderItem,
+  OrderStatus,
+  OrderType,
   Patient,
   Payment,
   PaymentMethod,
@@ -1155,6 +1163,23 @@ export async function completePosCheckout(
     'Completed Sale',
     `Invoice ${finalizedSale.invoiceNumber} for ${finalizedSale.customerName} — Total ৳ ${finalizedSale.grandTotal.toFixed(2)} (${finalizedSale.paymentMethod})`
   )
+
+  // Award loyalty points automatically for registered (non-walk-in) customers
+  const saleCustomer = await repositories.customers.getById(finalizedSale.customerId)
+  if (saleCustomer && !saleCustomer.isDefaultWalkIn) {
+    const earnedPts = calculateLoyaltyPointsEarned(finalizedSale.grandTotal)
+    if (earnedPts > 0) {
+      await adjustCustomerLoyaltyPoints({
+        customerId: saleCustomer.id,
+        type: 'earn',
+        points: earnedPts,
+        referenceId: finalizedSale.id,
+        referenceNo: finalizedSale.invoiceNumber,
+        notes: `Earned from invoice ${finalizedSale.invoiceNumber}`,
+      })
+    }
+  }
+
   await refreshSystemNotifications()
 
   return { sale: finalizedSale, items: finalizedItems }
@@ -2842,6 +2867,254 @@ export async function deleteStockSnapshot(id: string): Promise<void> {
   if (!existing) return
   await repositories.stockSnapshots.delete(id)
   await logActivity('Inventory', 'Deleted Stock Snapshot', `${existing.snapshotNumber} (${existing.label})`)
+}
+
+/* ============================================================================
+ * STEP 9 — ORDERS (WHOLESALE, INSTITUTIONAL, ADVANCE RX) & LOYALTY LEDGER
+ * ========================================================================== */
+
+export async function createOrder(params: {
+  orderType: OrderType
+  customerId: string
+  patientId?: string
+  prescriptionRef?: string
+  expectedDate: string
+  items: { productId: string; quantity: number; unitPrice?: number }[]
+  discountAmount?: number
+  advancePaid?: number
+  paymentMethod?: Exclude<PaymentMethod, 'split'>
+  notes?: string
+}): Promise<Order> {
+  if (!params.items.length) throw new Error('Add at least one product to the order.')
+  const [customer, patient, actor] = await Promise.all([
+    repositories.customers.getById(params.customerId),
+    params.patientId ? repositories.patients.getById(params.patientId) : Promise.resolve(undefined),
+    getActiveActor(),
+  ])
+  if (!customer) throw new Error('Selected customer not found.')
+
+  const orderItems: OrderItem[] = []
+  for (const line of params.items) {
+    const product = await repositories.products.getById(line.productId)
+    if (!product) throw new Error('Product in order not found.')
+    const qty = Math.floor(Number(line.quantity) || 0)
+    if (qty <= 0) throw new Error(`Quantity must be positive for ${product.name}.`)
+    const defaultPrice =
+      params.orderType === 'wholesale' && product.wholesalePrice > 0
+        ? product.wholesalePrice
+        : product.sellingPrice
+    const unitPrice = roundBdt(
+      line.unitPrice !== undefined && line.unitPrice >= 0 ? line.unitPrice : defaultPrice
+    )
+    orderItems.push({
+      id: uid('oi'),
+      productId: product.id,
+      productName: product.name,
+      sku: product.sku,
+      unit: product.unit,
+      quantity: qty,
+      unitPrice,
+      lineTotal: roundBdt(qty * unitPrice),
+    })
+  }
+
+  const totals = calculateOrderTotals({
+    items: orderItems,
+    discountAmount: params.discountAmount,
+    advancePaid: params.advancePaid,
+  })
+
+  const now = new Date().toISOString()
+  const year = new Date().getFullYear()
+  let created!: Order
+
+  await db.transaction('rw', [db.orders, db.settings], async () => {
+    const [currentSettings, existingOrders] = await Promise.all([
+      db.settings.get('app_settings'),
+      db.orders.toArray(),
+    ])
+    const { orderNumber, nextSeq } = formatNextOrderNumber(
+      year,
+      currentSettings?.sequences?.lastOrderSeq ?? 0,
+      existingOrders.map((o) => o.orderNumber)
+    )
+    if (currentSettings) {
+      await db.settings.update('app_settings', {
+        sequences: { ...currentSettings.sequences, lastOrderSeq: nextSeq },
+        updatedAt: now,
+      })
+    }
+
+    created = {
+      id: uid('ord'),
+      orderNumber,
+      orderType: params.orderType,
+      customerId: customer.id,
+      customerName: customer.name,
+      customerPhone: customer.phone,
+      patientId: patient?.id,
+      patientName: patient?.name,
+      prescriptionRef: params.prescriptionRef?.trim() || undefined,
+      expectedDate: params.expectedDate || toLocalDateKey(now),
+      items: orderItems,
+      itemsCount: totals.itemsCount,
+      subtotal: totals.subtotal,
+      discountAmount: totals.discountAmount,
+      grandTotal: totals.grandTotal,
+      advancePaid: totals.advancePaid,
+      balanceDue: totals.balanceDue,
+      paymentMethod: params.paymentMethod || 'cash',
+      status: 'pending',
+      notes: params.notes?.trim() || undefined,
+      createdBy: actor.name,
+      createdAt: now,
+      updatedAt: now,
+    }
+    await db.orders.add(created)
+  })
+
+  await logActivity(
+    'Orders',
+    'Created Order',
+    `${created.orderNumber} (${created.orderType}) for ${customer.name} — ৳ ${created.grandTotal.toFixed(2)}`
+  )
+  return created
+}
+
+export async function updateOrderStatus(orderId: string, nextStatus: OrderStatus): Promise<Order> {
+  const order = await repositories.orders.getById(orderId)
+  if (!order) throw new Error('Order not found.')
+  if (order.status === 'converted_to_sale') {
+    throw new Error(`Order ${order.orderNumber} has already been converted to invoice ${order.convertedInvoiceNumber}.`)
+  }
+  const now = new Date().toISOString()
+  await db.orders.update(order.id, { status: nextStatus, updatedAt: now })
+  await logActivity(
+    'Orders',
+    'Updated Order Status',
+    `${order.orderNumber} status changed: ${order.status} -> ${nextStatus}`
+  )
+  return (await repositories.orders.getById(order.id))!
+}
+
+/**
+ * Converts a confirmed/ready Order into an authoritative POS Sale Invoice using strict FEFO
+ * batch allocation, preventing double-conversion and applying any advance deposit.
+ */
+export async function convertOrderToSale(params: {
+  orderId: string
+  paymentMethod?: Exclude<PaymentMethod, 'split'>
+  additionalPaidAmount?: number
+}): Promise<{ order: Order; sale: Sale }> {
+  const order = await repositories.orders.getById(params.orderId)
+  if (!order) throw new Error('Order not found.')
+  if (order.status === 'converted_to_sale') {
+    throw new Error(`Order ${order.orderNumber} was already converted to invoice ${order.convertedInvoiceNumber}.`)
+  }
+  if (order.status === 'cancelled') {
+    throw new Error(`Cancelled order ${order.orderNumber} cannot be converted to a sale.`)
+  }
+
+  const paidTotal = roundBdt(
+    order.advancePaid + Math.max(0, Number(params.additionalPaidAmount ?? order.balanceDue) || 0)
+  )
+
+  const { sale } = await completePosCheckout({
+    customerId: order.customerId,
+    patientId: order.patientId,
+    prescriptionRef: order.prescriptionRef,
+    items: order.items.map((i) => ({
+      productId: i.productId,
+      quantity: i.quantity,
+      unitPrice: i.unitPrice,
+    })),
+    discountType: 'fixed',
+    discountValue: order.discountAmount,
+    insuranceAmount: 0,
+    deliveryCharge: 0,
+    vatRate: 0,
+    paymentMethod: params.paymentMethod || order.paymentMethod || 'cash',
+    paidAmount: paidTotal,
+    notes: `Converted from ${order.orderNumber} (${order.orderType})${order.notes ? ` — ${order.notes}` : ''}`,
+  })
+
+  const now = new Date().toISOString()
+  await db.orders.update(order.id, {
+    status: 'converted_to_sale',
+    convertedSaleId: sale.id,
+    convertedInvoiceNumber: sale.invoiceNumber,
+    updatedAt: now,
+  })
+
+  await logActivity(
+    'Orders',
+    'Converted Order to Sale',
+    `${order.orderNumber} -> Invoice ${sale.invoiceNumber} (৳ ${sale.grandTotal.toFixed(2)})`
+  )
+  const updatedOrder = (await repositories.orders.getById(order.id))!
+  return { order: updatedOrder, sale }
+}
+
+export async function adjustCustomerLoyaltyPoints(params: {
+  customerId: string
+  type: LoyaltyTransaction['type']
+  points: number // positive magnitude for earn/redeem/reversal; signed for manual_adjust
+  referenceId?: string
+  referenceNo?: string
+  notes?: string
+}): Promise<LoyaltyTransaction> {
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+  let txn!: LoyaltyTransaction
+
+  await db.transaction('rw', [db.customers, db.loyaltyTransactions], async () => {
+    const cust = await db.customers.get(params.customerId)
+    if (!cust) throw new Error('Customer not found.')
+
+    const currentBalance = Math.max(0, Math.floor(cust.loyaltyPoints ?? 0))
+    const rawPts = Math.trunc(Number(params.points) || 0)
+    if (rawPts === 0) throw new Error('Points value must be non-zero.')
+
+    let signedDelta = rawPts
+    if (params.type === 'earn') signedDelta = Math.abs(rawPts)
+    else if (params.type === 'redeem' || params.type === 'return_reversal') {
+      signedDelta = -Math.abs(rawPts)
+    }
+
+    const nextBalance = currentBalance + signedDelta
+    if (nextBalance < 0) {
+      throw new Error(
+        `Cannot redeem ${Math.abs(signedDelta)} points — ${cust.name} only has ${currentBalance} loyalty points.`
+      )
+    }
+
+    await db.customers.update(cust.id, {
+      loyaltyPoints: nextBalance,
+      updatedAt: now,
+    })
+
+    txn = {
+      id: uid('loy'),
+      customerId: cust.id,
+      customerName: cust.name,
+      type: params.type,
+      points: signedDelta,
+      balanceAfter: nextBalance,
+      referenceId: params.referenceId,
+      referenceNo: params.referenceNo,
+      notes: params.notes?.trim() || undefined,
+      recordedBy: actor.name,
+      createdAt: now,
+    }
+    await db.loyaltyTransactions.add(txn)
+  })
+
+  await logActivity(
+    'Customers',
+    'Loyalty Points Updated',
+    `${txn.customerName}: ${txn.points > 0 ? '+' : ''}${txn.points} pts (${txn.type}) -> Balance: ${txn.balanceAfter}`
+  )
+  return txn
 }
 
 export async function createCategory(data: Omit<Category, 'id' | 'slug' | 'createdAt'>): Promise<Category> {

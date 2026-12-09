@@ -188,6 +188,27 @@ export function useStockSnapshots() {
   )
 }
 
+export function useOrders() {
+  return (
+    useLiveQuery(
+      () => db.orders.orderBy('createdAt').reverse().toArray(),
+      []
+    ) ?? []
+  )
+}
+
+export function useLoyaltyTransactions(customerId?: string) {
+  return (
+    useLiveQuery(
+      () =>
+        customerId
+          ? db.loyaltyTransactions.where('customerId').equals(customerId).reverse().toArray()
+          : db.loyaltyTransactions.orderBy('createdAt').reverse().toArray(),
+      [customerId]
+    ) ?? []
+  )
+}
+
 export function useActiveStaff() {
   const settings = useSettings()
   const staff = useStaff()

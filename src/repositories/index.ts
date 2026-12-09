@@ -12,7 +12,9 @@ import type {
   Expense,
   ExpenseCategory,
   GoodsReceivedNote,
+  LoyaltyTransaction,
   NotificationItem,
+  Order,
   Patient,
   Payment,
   Prescription,
@@ -110,6 +112,8 @@ export const repositories = {
   requiredItems: new DexieRepository<RequiredItem>(db.requiredItems),
   goodsReceivedNotes: new DexieRepository<GoodsReceivedNote>(db.goodsReceivedNotes),
   stockSnapshots: new DexieRepository<StockSnapshot>(db.stockSnapshots),
+  orders: new DexieRepository<Order>(db.orders),
+  loyaltyTransactions: new DexieRepository<LoyaltyTransaction>(db.loyaltyTransactions),
 }
 
 export { db }

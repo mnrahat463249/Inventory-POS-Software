@@ -45,6 +45,7 @@ export const SIDEBAR_NAV_ITEMS: NavItem[] = [
   { to: '/inventory/batches', label: 'Batch & Expiry', icon: Layers, group: 'Inventory' },
   { to: '/required-items', label: 'Required Items', icon: ClipboardList, group: 'Inventory' },
 
+  { to: '/orders', label: 'Orders', icon: ShoppingCart, group: 'Transactions' },
   { to: '/purchases', label: 'Purchases', icon: ClipboardList, group: 'Transactions' },
   { to: '/purchases/returns', label: 'Purchase Returns', icon: Undo2, group: 'Transactions' },
   { to: '/sales', label: 'Sales History', icon: ReceiptText, group: 'Transactions' },
