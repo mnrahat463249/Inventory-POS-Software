@@ -179,6 +179,15 @@ export function useGoodsReceivedNotes(purchaseId?: string) {
   )
 }
 
+export function useStockSnapshots() {
+  return (
+    useLiveQuery(
+      () => db.stockSnapshots.orderBy('createdAt').reverse().toArray(),
+      []
+    ) ?? []
+  )
+}
+
 export function useActiveStaff() {
   const settings = useSettings()
   const staff = useStaff()

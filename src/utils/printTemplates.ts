@@ -11,6 +11,7 @@ import type {
   Purchase,
   Sale,
   SaleItem,
+  Supplier,
 } from '@/types'
 
 function esc(val?: string | null): string {
@@ -526,4 +527,77 @@ export function printCommercialProfitReport(params: {
     </div>
   `
   openPrintWindow(`Commercial & Profit — ${params.periodLabel}`, html, '@page { size: A4 landscape; margin: 12mm; }')
+}
+
+export function printSupplierPaymentReceipt(
+  payment: Payment,
+  supplier: Supplier | undefined,
+  settings?: AppSettings
+): void {
+  const storeName = settings?.store.storeName || 'Demo Pharmacy'
+  const html = `
+    <div style="max-width:680px;margin:0 auto;font-family:Inter,Arial,sans-serif;color:#202B3C;">
+      <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #328CC6;padding-bottom:12px;margin-bottom:16px;">
+        <div style="display:flex;align-items:center;gap:12px;">
+          ${getLogoHtml(settings)}
+          <div>
+            <div style="font-size:18px;font-weight:800;">${esc(storeName)}</div>
+            <div style="font-size:11px;color:#7B8494;">${esc(settings?.store.address || 'Dhaka, Bangladesh')}</div>
+          </div>
+        </div>
+        <div style="text-align:right;">
+          <div style="font-size:15px;font-weight:800;color:#328CC6;">SUPPLIER PAYMENT VOUCHER</div>
+          <div style="font-size:13px;font-weight:700;">${esc(payment.paymentNumber)}</div>
+          <div style="font-size:11px;color:#7B8494;">${formatDateTime(payment.createdAt)}</div>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;background:#F8FAFC;border:1px solid #E5EAF0;border-radius:6px;padding:12px;margin-bottom:16px;font-size:12px;">
+        <div>
+          <div><strong>Paid To (Supplier):</strong> ${esc(supplier?.name || payment.entityName)}</div>
+          <div><strong>Company:</strong> ${esc(supplier?.companyName || '—')}</div>
+          <div><strong>Phone:</strong> ${esc(supplier?.phone || '—')}</div>
+        </div>
+        <div style="text-align:right;">
+          <div><strong>Payment Method:</strong> ${esc(payment.method.replace('_', ' ').toUpperCase())}</div>
+          <div><strong>Reference / Cheque #:</strong> ${esc(payment.transactionRef || payment.referenceNo || '—')}</div>
+          <div><strong>Recorded By:</strong> ${esc(payment.recordedBy)}</div>
+        </div>
+      </div>
+
+      <table style="width:100%;border-collapse:collapse;font-size:12px;margin-bottom:16px;">
+        <thead>
+          <tr style="background:#F8FAFC;border-y:1px solid #E5EAF0;">
+            <th style="padding:8px;text-align:left;">Description</th>
+            <th style="padding:8px;text-align:right;">Amount (BDT)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td style="padding:10px;border-bottom:1px solid #E5EAF0;">${esc(payment.notes || 'Supplier due settlement')}</td>
+            <td style="padding:10px;border-bottom:1px solid #E5EAF0;text-align:right;font-weight:800;font-size:15px;color:#299D50;">${formatCurrency(payment.amount)}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      ${
+        supplier
+          ? `<div style="display:flex;justify-content:flex-end;margin-bottom:18px;">
+              <div style="width:260px;background:#F8FAFC;border:1px solid #E5EAF0;border-radius:6px;padding:10px;font-size:12px;">
+                <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
+                  <span>Remaining Payable Due:</span>
+                  <strong style="color:${supplier.outstandingDue > 0 ? '#D94B4B' : '#299D50'};">${formatCurrency(supplier.outstandingDue)}</strong>
+                </div>
+              </div>
+            </div>`
+          : ''
+      }
+
+      <div style="display:flex;justify-content:space-between;margin-top:44px;font-size:11px;color:#7B8494;">
+        <div style="border-top:1px solid #CBD5E1;padding-top:6px;width:180px;text-align:center;">Authorized Signatory</div>
+        <div style="border-top:1px solid #CBD5E1;padding-top:6px;width:180px;text-align:center;">Supplier / Receiver Signature</div>
+      </div>
+    </div>
+  `
+  openPrintWindow(`Supplier Payment — ${payment.paymentNumber}`, html, '@page { size: A4; margin: 14mm; }')
 }

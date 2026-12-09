@@ -24,6 +24,7 @@ import type {
   SaleItem,
   StaffMember,
   StockMovement,
+  StockSnapshot,
   Supplier,
 } from '@/types'
 
@@ -53,6 +54,7 @@ export class DemoPharmacyDatabase extends Dexie {
   settings!: EntityTable<AppSettings, 'id'>
   requiredItems!: EntityTable<RequiredItem, 'id'>
   goodsReceivedNotes!: EntityTable<GoodsReceivedNote, 'id'>
+  stockSnapshots!: EntityTable<StockSnapshot, 'id'>
 
   constructor() {
     super('DemoPharmacyManagementDB')
@@ -162,6 +164,39 @@ export class DemoPharmacyDatabase extends Dexie {
       settings: 'id',
       requiredItems: 'id, productId, status, source, productType, manufacturer, createdAt',
       goodsReceivedNotes: 'id, grnNumber, purchaseId, purchaseNumber, supplierId, receivedDate, createdAt',
+    })
+
+    // Version 4 (Additive only): Adds immutable Stock Position Snapshots store
+    this.version(4).stores({
+      products: 'id, sku, barcode, categoryId, brand, status, expiryDate, name',
+      categories: 'id, name, slug',
+      brands: 'id, name',
+      batches: 'id, productId, batchNumber, expiryDate, status, purchaseId',
+      stockMovements: 'id, productId, batchId, type, referenceId, createdAt',
+      sales:
+        'id, invoiceNumber, customerId, patientId, prescriptionId, doctorId, paymentStatus, paymentMethod, status, createdAt',
+      saleItems: 'id, saleId, productId',
+      draftSales: 'id, updatedAt',
+      purchases:
+        'id, purchaseNumber, supplierId, paymentStatus, stockReceived, purchaseDate, createdAt',
+      purchaseItems: 'id, purchaseId, productId',
+      customers: 'id, customerCode, name, phone, customerType, status, isDefaultWalkIn',
+      patients: 'id, patientCode, name, linkedCustomerId, phone, status',
+      doctors: 'id, doctorCode, name, specialization, phone, status',
+      prescriptions:
+        'id, prescriptionCode, patientId, customerId, doctorId, prescriptionDate, referenceNumber',
+      suppliers: 'id, name, phone',
+      payments: 'id, paymentNumber, entityType, entityId, referenceId, direction, method, createdAt',
+      expenses: 'id, expenseNumber, categoryId, expenseDate, createdAt',
+      expenseCategories: 'id, name',
+      returns: 'id, returnNumber, returnType, referenceId, partyId, createdAt',
+      notifications: 'id, type, severity, read, createdAt',
+      staff: 'id, email, role, status',
+      activityLogs: 'id, staffId, module, createdAt',
+      settings: 'id',
+      requiredItems: 'id, productId, status, source, productType, manufacturer, createdAt',
+      goodsReceivedNotes: 'id, grnNumber, purchaseId, purchaseNumber, supplierId, receivedDate, createdAt',
+      stockSnapshots: 'id, snapshotNumber, snapshotDate, createdAt',
     })
   }
 }

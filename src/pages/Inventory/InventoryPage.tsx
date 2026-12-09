@@ -5,10 +5,13 @@ import {
   ArrowDownUp,
   Banknote,
   Boxes,
+  Camera,
   Clock,
   Download,
+  GitCompare,
   PackageMinus,
   PackagePlus,
+  Trash2,
   TrendingUp,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -23,24 +26,50 @@ import {
   StatCard,
 } from '@/components/common/ui'
 import { DataTable } from '@/components/common/DataTable'
-import { useBatches, useProducts, useSettings, useStockMovements } from '@/hooks/useData'
-import { recordStockAdjustment } from '@/services/pharmacyService'
-import { calculateBatchInventoryValuation, isProductDeleted } from '@/utils/calculations'
+import {
+  useBatches,
+  useProducts,
+  useSettings,
+  useStockMovements,
+  useStockSnapshots,
+} from '@/hooks/useData'
+import {
+  createStockSnapshot,
+  deleteStockSnapshot,
+  recordStockAdjustment,
+} from '@/services/pharmacyService'
+import {
+  buildStockPositionSummary,
+  calculateBatchInventoryValuation,
+  compareStockSnapshots,
+  getEffectiveProductType,
+  isProductDeleted,
+} from '@/utils/calculations'
 import { formatCurrency } from '@/utils/currency'
 import { formatDate, formatDateTime, isExpiredDate, isExpiringSoonDate } from '@/utils/date'
 import { exportToCsv } from '@/utils/export'
-import type { Product, StockMovement, StockMovementType } from '@/types'
+import type { Product, ProductClassification, StockMovement, StockMovementType } from '@/types'
 
-type InventoryTab = 'overview' | 'movements' | 'alerts' | 'valuation'
+type InventoryTab = 'overview' | 'movements' | 'alerts' | 'valuation' | 'snapshots'
 
 export function InventoryPage() {
   const products = useProducts()
   const batches = useBatches()
   const movements = useStockMovements()
+  const snapshots = useStockSnapshots()
   const settings = useSettings()
   const expiryAlertDays = settings?.inventory.expiryAlertDays ?? 90
 
   const [tab, setTab] = useState<InventoryTab>('overview')
+  const [classFilter, setClassFilter] = useState<'all' | ProductClassification>('all')
+  const [snapshotModalOpen, setSnapshotModalOpen] = useState(false)
+  const [snapshotLabel, setSnapshotLabel] = useState('')
+  const [snapshotNotes, setSnapshotNotes] = useState('')
+  const [savingSnapshot, setSavingSnapshot] = useState(false)
+  const [baselineId, setBaselineId] = useState('')
+  const [targetId, setTargetId] = useState('LIVE')
+  const [compareChangedOnly, setCompareChangedOnly] = useState(false)
+
   const [adjustOpen, setAdjustOpen] = useState(false)
   const [adjType, setAdjType] = useState<StockMovementType>('stock_in')
   const [adjProductId, setAdjProductId] = useState('')
@@ -57,6 +86,51 @@ export function InventoryPage() {
     () => products.filter((p) => !p.isService && !isProductDeleted(p)),
     [products]
   )
+
+  const filteredProducts = useMemo(
+    () =>
+      classFilter === 'all'
+        ? physicalProducts
+        : physicalProducts.filter((p) => getEffectiveProductType(p) === classFilter),
+    [physicalProducts, classFilter]
+  )
+
+  const stockPosition = useMemo(
+    () => buildStockPositionSummary({ products, batches }),
+    [products, batches]
+  )
+
+  const comparison = useMemo(() => {
+    const resolvedBaseId = baselineId || snapshots[0]?.id || ''
+    const baseSnap = snapshots.find((s) => s.id === resolvedBaseId)
+    if (!baseSnap) return null
+    const targetSnap =
+      targetId === 'LIVE'
+        ? { label: 'Live Current Stock', items: stockPosition.items }
+        : snapshots.find((s) => s.id === targetId)
+    if (!targetSnap) return null
+    return compareStockSnapshots(baseSnap, targetSnap)
+  }, [baselineId, targetId, snapshots, stockPosition.items])
+
+  const handleSaveSnapshot = async () => {
+    setSavingSnapshot(true)
+    try {
+      const snap = await createStockSnapshot({
+        label: snapshotLabel,
+        notes: snapshotNotes,
+      })
+      toast.success(`Saved stock snapshot ${snap.snapshotNumber} (${snap.totalSellableUnits} units)`)
+      setBaselineId(snap.id)
+      setTargetId('LIVE')
+      setSnapshotLabel('')
+      setSnapshotNotes('')
+      setSnapshotModalOpen(false)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to save snapshot')
+    } finally {
+      setSavingSnapshot(false)
+    }
+  }
 
   const metrics = useMemo(() => {
     const valuation = calculateBatchInventoryValuation(batches, products, expiryAlertDays)
@@ -370,6 +444,7 @@ export function InventoryPage() {
               })`,
             ],
             ['valuation', 'Stock Valuation'],
+            ['snapshots', `Stock Position & Snapshots (${snapshots.length})`],
           ] as [InventoryTab, string][]
         ).map(([key, label]) => (
           <button
@@ -389,9 +464,21 @@ export function InventoryPage() {
 
       {tab === 'overview' && (
         <DataTable
-          data={physicalProducts}
+          data={filteredProducts}
           columns={overviewColumns}
           searchPlaceholder="Search inventory by product or SKU..."
+          toolbarRight={
+            <Select
+              aria-label="Filter stock by product type"
+              value={classFilter}
+              onChange={(e) => setClassFilter(e.target.value as 'all' | ProductClassification)}
+              className="w-44 h-8"
+            >
+              <option value="all">All Stock ({physicalProducts.length})</option>
+              <option value="pharmacy">Pharmacy Stock ({stockPosition.pharmacyProducts})</option>
+              <option value="non_pharmacy">Non-Pharmacy Stock ({stockPosition.nonPharmacyProducts})</option>
+            </Select>
+          }
         />
       )}
 
@@ -463,39 +550,380 @@ export function InventoryPage() {
       )}
 
       {tab === 'valuation' && (
-        <div className="rounded-lg border border-[#E5EAF0] bg-white overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
-              <tr>
-                <th className="px-3 py-2.5 font-semibold">Product</th>
-                <th className="px-3 py-2.5 font-semibold text-right">Stock</th>
-                <th className="px-3 py-2.5 font-semibold text-right">Avg Cost</th>
-                <th className="px-3 py-2.5 font-semibold text-right">Selling Price</th>
-                <th className="px-3 py-2.5 font-semibold text-right">Total Cost (BDT)</th>
-                <th className="px-3 py-2.5 font-semibold text-right">Retail Value (BDT)</th>
-                <th className="px-3 py-2.5 font-semibold text-right">Potential Profit</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#F1F5F9]">
-              {physicalProducts.map((p) => {
-                const cost = p.stock * p.purchasePrice
-                const retail = p.stock * p.sellingPrice
-                return (
-                  <tr key={p.id}>
-                    <td className="px-3 py-2 font-medium">{p.name}</td>
-                    <td className="px-3 py-2 text-right">{p.stock} {p.unit}</td>
-                    <td className="px-3 py-2 text-right">{formatCurrency(p.purchasePrice)}</td>
-                    <td className="px-3 py-2 text-right">{formatCurrency(p.sellingPrice)}</td>
-                    <td className="px-3 py-2 text-right">{formatCurrency(cost)}</td>
-                    <td className="px-3 py-2 text-right font-semibold text-[#328CC6]">{formatCurrency(retail)}</td>
-                    <td className="px-3 py-2 text-right font-semibold text-[#299D50]">{formatCurrency(retail - cost)}</td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
+        <div className="space-y-3">
+          <div className="flex justify-end">
+            <Select
+              aria-label="Filter valuation by product type"
+              value={classFilter}
+              onChange={(e) => setClassFilter(e.target.value as 'all' | ProductClassification)}
+              className="w-48 h-8"
+            >
+              <option value="all">All Stock ({physicalProducts.length})</option>
+              <option value="pharmacy">Pharmacy Stock ({stockPosition.pharmacyProducts})</option>
+              <option value="non_pharmacy">Non-Pharmacy Stock ({stockPosition.nonPharmacyProducts})</option>
+            </Select>
+          </div>
+          <div className="rounded-lg border border-[#E5EAF0] bg-white overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
+                <tr>
+                  <th className="px-3 py-2.5 font-semibold">Product</th>
+                  <th className="px-3 py-2.5 font-semibold">Classification</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Stock</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Avg Cost</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Selling Price</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Total Cost (BDT)</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Retail Value (BDT)</th>
+                  <th className="px-3 py-2.5 font-semibold text-right">Potential Profit</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F1F5F9]">
+                {filteredProducts.map((p) => {
+                  const cost = p.stock * p.purchasePrice
+                  const retail = p.stock * p.sellingPrice
+                  const pType = getEffectiveProductType(p)
+                  return (
+                    <tr key={p.id}>
+                      <td className="px-3 py-2 font-medium">{p.name}</td>
+                      <td className="px-3 py-2">
+                        <Badge variant={pType === 'pharmacy' ? 'primary' : 'default'}>
+                          {pType === 'pharmacy' ? 'Pharmacy' : 'Non-Pharmacy'}
+                        </Badge>
+                      </td>
+                      <td className="px-3 py-2 text-right">{p.stock} {p.unit}</td>
+                      <td className="px-3 py-2 text-right">{formatCurrency(p.purchasePrice)}</td>
+                      <td className="px-3 py-2 text-right">{formatCurrency(p.sellingPrice)}</td>
+                      <td className="px-3 py-2 text-right">{formatCurrency(cost)}</td>
+                      <td className="px-3 py-2 text-right font-semibold text-[#328CC6]">{formatCurrency(retail)}</td>
+                      <td className="px-3 py-2 text-right font-semibold text-[#299D50]">{formatCurrency(retail - cost)}</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
+
+      {tab === 'snapshots' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <StatCard
+              label="Pharmacy Stock Position"
+              value={formatCurrency(stockPosition.pharmacyCostValue)}
+              subtext={`${stockPosition.pharmacyUnits.toLocaleString()} sellable units • ${stockPosition.pharmacyProducts} items`}
+              tone="primary"
+            />
+            <StatCard
+              label="Non-Pharmacy Stock Position"
+              value={formatCurrency(stockPosition.nonPharmacyCostValue)}
+              subtext={`${stockPosition.nonPharmacyUnits.toLocaleString()} sellable units • ${stockPosition.nonPharmacyProducts} items`}
+              tone="success"
+            />
+            <StatCard
+              label="Saved Stock Snapshots"
+              value={snapshots.length}
+              subtext={`Live Total MRP Value: ${formatCurrency(stockPosition.totalMrpValue)}`}
+              icon={<Camera className="h-4 w-4" />}
+            />
+          </div>
+
+          <div className="rounded-lg border border-[#E5EAF0] bg-white p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-[#202B3C]">Saved Stock Snapshots</h3>
+                <p className="text-[11px] text-[#7B8494]">
+                  Capture immutable point-in-time stock positions to audit daily/monthly inventory changes.
+                </p>
+              </div>
+              <Button onClick={() => setSnapshotModalOpen(true)}>
+                <Camera className="h-3.5 w-3.5" />
+                Save Stock Snapshot
+              </Button>
+            </div>
+
+            {snapshots.length === 0 ? (
+              <p className="text-xs text-[#7B8494] py-4 text-center">
+                No snapshots saved yet. Click &ldquo;Save Stock Snapshot&rdquo; to record today&apos;s stock position.
+              </p>
+            ) : (
+              <div className="overflow-x-auto border border-[#E5EAF0] rounded-md">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">Snapshot #</th>
+                      <th className="px-3 py-2 font-semibold">Date</th>
+                      <th className="px-3 py-2 font-semibold">Label</th>
+                      <th className="px-3 py-2 font-semibold text-right">Sellable Units</th>
+                      <th className="px-3 py-2 font-semibold text-right">Pharmacy TP</th>
+                      <th className="px-3 py-2 font-semibold text-right">Non-Pharmacy TP</th>
+                      <th className="px-3 py-2 font-semibold text-right">Total TP Value</th>
+                      <th className="px-3 py-2 font-semibold text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#F1F5F9]">
+                    {snapshots.map((s) => (
+                      <tr key={s.id}>
+                        <td className="px-3 py-2 font-mono font-semibold text-[#328CC6]">{s.snapshotNumber}</td>
+                        <td className="px-3 py-2 whitespace-nowrap">{s.snapshotDate}</td>
+                        <td className="px-3 py-2 font-medium">{s.label}</td>
+                        <td className="px-3 py-2 text-right font-semibold">{s.totalSellableUnits.toLocaleString()}</td>
+                        <td className="px-3 py-2 text-right">{formatCurrency(s.pharmacyCostValue)}</td>
+                        <td className="px-3 py-2 text-right">{formatCurrency(s.nonPharmacyCostValue)}</td>
+                        <td className="px-3 py-2 text-right font-bold">{formatCurrency(s.totalCostValue)}</td>
+                        <td className="px-3 py-2 text-right">
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="text-[#D94B4B]"
+                            title="Delete Snapshot"
+                            onClick={async () => {
+                              await deleteStockSnapshot(s.id)
+                              toast.success(`Deleted snapshot ${s.snapshotNumber}`)
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {snapshots.length > 0 && (
+            <div className="rounded-lg border border-[#E5EAF0] bg-white p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <GitCompare className="h-4 w-4 text-[#328CC6]" />
+                  <h3 className="text-sm font-bold text-[#202B3C]">Compare Stock Snapshots</h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Select
+                    aria-label="Baseline snapshot"
+                    value={baselineId || snapshots[0]?.id || ''}
+                    onChange={(e) => setBaselineId(e.target.value)}
+                    className="w-56 h-8"
+                  >
+                    {snapshots.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        Base: {s.snapshotNumber} — {s.label}
+                      </option>
+                    ))}
+                  </Select>
+                  <Select
+                    aria-label="Target snapshot"
+                    value={targetId}
+                    onChange={(e) => setTargetId(e.target.value)}
+                    className="w-56 h-8"
+                  >
+                    <option value="LIVE">Target: Live Current Stock</option>
+                    {snapshots.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        Target: {s.snapshotNumber} — {s.label}
+                      </option>
+                    ))}
+                  </Select>
+                  <label className="flex items-center gap-1.5 text-xs text-[#5A6577] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={compareChangedOnly}
+                      onChange={(e) => setCompareChangedOnly(e.target.checked)}
+                    />
+                    Changed only
+                  </label>
+                  {comparison && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() =>
+                        exportToCsv(
+                          comparison.rows.map((r) => ({
+                            Product: r.productName,
+                            SKU: r.sku,
+                            Type: r.productType,
+                            BaselineUnits: r.baselineUnits,
+                            TargetUnits: r.targetUnits,
+                            QtyVariance: r.qtyVariance,
+                            BaselineCostBDT: r.baselineCostValue,
+                            TargetCostBDT: r.targetCostValue,
+                            CostVarianceBDT: r.costValueVariance,
+                            Status: r.status,
+                          })),
+                          'stock-snapshot-comparison.csv'
+                        )
+                      }
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Export Comparison
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {comparison && (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 rounded-md border border-[#E5EAF0] bg-[#F8FAFC] p-3 text-xs">
+                    <div>
+                      <span className="text-[#7B8494] block">Baseline Units</span>
+                      <span className="font-bold">{comparison.baselineTotalUnits.toLocaleString()}</span>
+                    </div>
+                    <div>
+                      <span className="text-[#7B8494] block">Target Units</span>
+                      <span className="font-bold">{comparison.targetTotalUnits.toLocaleString()}</span>
+                    </div>
+                    <div>
+                      <span className="text-[#7B8494] block">Net Unit Variance</span>
+                      <span
+                        className={`font-bold ${
+                          comparison.netQtyVariance > 0
+                            ? 'text-[#299D50]'
+                            : comparison.netQtyVariance < 0
+                              ? 'text-[#D94B4B]'
+                              : 'text-[#202B3C]'
+                        }`}
+                      >
+                        {comparison.netQtyVariance > 0 ? '+' : ''}
+                        {comparison.netQtyVariance.toLocaleString()} ({comparison.changedProductsCount} changed)
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[#7B8494] block">Net TP Cost Variance</span>
+                      <span
+                        className={`font-bold ${
+                          comparison.netCostVariance > 0
+                            ? 'text-[#299D50]'
+                            : comparison.netCostVariance < 0
+                              ? 'text-[#D94B4B]'
+                              : 'text-[#202B3C]'
+                        }`}
+                      >
+                        {comparison.netCostVariance > 0 ? '+' : ''}
+                        {formatCurrency(comparison.netCostVariance)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto border border-[#E5EAF0] rounded-md max-h-80 overflow-y-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0] sticky top-0">
+                        <tr>
+                          <th className="px-3 py-2 font-semibold">Product</th>
+                          <th className="px-3 py-2 font-semibold">Type</th>
+                          <th className="px-3 py-2 font-semibold text-right">Base Qty</th>
+                          <th className="px-3 py-2 font-semibold text-right">Target Qty</th>
+                          <th className="px-3 py-2 font-semibold text-right">Qty Variance</th>
+                          <th className="px-3 py-2 font-semibold text-right">Base TP Cost</th>
+                          <th className="px-3 py-2 font-semibold text-right">Target TP Cost</th>
+                          <th className="px-3 py-2 font-semibold text-right">Value Variance</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#F1F5F9]">
+                        {comparison.rows
+                          .filter((r) => (!compareChangedOnly ? true : r.status !== 'unchanged'))
+                          .map((r) => (
+                            <tr key={r.productId}>
+                              <td className="px-3 py-2 font-medium">
+                                {r.productName}
+                                <span className="text-[10px] text-[#7B8494] ml-1.5">{r.sku}</span>
+                              </td>
+                              <td className="px-3 py-2">
+                                <Badge variant={r.productType === 'pharmacy' ? 'primary' : 'default'}>
+                                  {r.productType === 'pharmacy' ? 'Pharmacy' : 'Non-Pharmacy'}
+                                </Badge>
+                              </td>
+                              <td className="px-3 py-2 text-right">{r.baselineUnits}</td>
+                              <td className="px-3 py-2 text-right">{r.targetUnits}</td>
+                              <td
+                                className={`px-3 py-2 text-right font-bold ${
+                                  r.qtyVariance > 0
+                                    ? 'text-[#299D50]'
+                                    : r.qtyVariance < 0
+                                      ? 'text-[#D94B4B]'
+                                      : 'text-[#7B8494]'
+                                }`}
+                              >
+                                {r.qtyVariance > 0 ? '+' : ''}
+                                {r.qtyVariance}
+                              </td>
+                              <td className="px-3 py-2 text-right">{formatCurrency(r.baselineCostValue)}</td>
+                              <td className="px-3 py-2 text-right">{formatCurrency(r.targetCostValue)}</td>
+                              <td
+                                className={`px-3 py-2 text-right font-bold ${
+                                  r.costValueVariance > 0
+                                    ? 'text-[#299D50]'
+                                    : r.costValueVariance < 0
+                                      ? 'text-[#D94B4B]'
+                                      : 'text-[#7B8494]'
+                                }`}
+                              >
+                                {r.costValueVariance > 0 ? '+' : ''}
+                                {formatCurrency(r.costValueVariance)}
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Save Stock Snapshot Modal */}
+      <Modal
+        open={snapshotModalOpen}
+        onOpenChange={setSnapshotModalOpen}
+        title="Save Point-in-Time Stock Snapshot"
+        description="Creates an immutable record of current sellable batch quantities and TP/Retail/MRP valuations."
+        maxWidthClass="max-w-md"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setSnapshotModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button onClick={handleSaveSnapshot} disabled={savingSnapshot}>
+              <Camera className="h-3.5 w-3.5" />
+              {savingSnapshot ? 'Saving...' : 'Save Snapshot'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <div className="rounded border border-[#E5EAF0] bg-[#F8FAFC] p-3 flex justify-between">
+            <div>
+              <div className="text-[#7B8494]">Current Sellable Units</div>
+              <div className="font-bold text-sm">{stockPosition.totalSellableUnits.toLocaleString()}</div>
+            </div>
+            <div className="text-right">
+              <div className="text-[#7B8494]">Total TP Cost Value</div>
+              <div className="font-bold text-sm text-[#328CC6]">{formatCurrency(stockPosition.totalCostValue)}</div>
+            </div>
+          </div>
+          <div>
+            <Label htmlFor="snap-label">Snapshot Label</Label>
+            <Input
+              id="snap-label"
+              value={snapshotLabel}
+              onChange={(e) => setSnapshotLabel(e.target.value)}
+              placeholder="e.g. Morning Opening Count / Month-End Audit"
+            />
+          </div>
+          <div>
+            <Label htmlFor="snap-notes">Notes (optional)</Label>
+            <Input
+              id="snap-notes"
+              value={snapshotNotes}
+              onChange={(e) => setSnapshotNotes(e.target.value)}
+              placeholder="Optional audit remarks"
+            />
+          </div>
+        </div>
+      </Modal>
 
       {/* Stock Movement / Adjustment Modal */}
       <Modal

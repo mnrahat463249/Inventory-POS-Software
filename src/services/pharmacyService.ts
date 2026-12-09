@@ -2,15 +2,19 @@ import { db, repositories } from '@/repositories'
 import {
   allocateFefoBatches,
   buildLasaAuditPayload,
+  buildStockPositionSummary,
   calculateReturnLineBreakdown,
   calculateSaleTotals,
   calculateWeightedBatchUnitCost,
   computeMultiBatchRestockPlan,
   findMatchingBatch,
   formatNextGrnNumber,
+  formatNextSnapshotNumber,
   getPurchaseItemProgress,
   isProductDeleted,
+  isPurchaseReturnCreditApplied,
   roundBdt,
+  toLocalDateKey,
   validateDeliveryDispatch,
   validateGrnReceiveLines,
   validateProductUniqueness,
@@ -54,7 +58,9 @@ import type {
   StaffRole,
   StockMovement,
   StockMovementType,
+  StockSnapshot,
   Supplier,
+  SupplierCreditNoteStatus,
 } from '@/types'
 
 function uid(prefix: string): string {
@@ -2118,15 +2124,20 @@ export async function processPurchaseReturn(params: {
   items: { purchaseItemId: string; quantity: number }[]
   refundMethod: Exclude<PaymentMethod, 'split'>
   reason: string
+  settlementMode?: 'pending_credit' | 'immediate'
+  creditNoteNumber?: string
 }): Promise<ReturnRecord> {
   const purchase = await repositories.purchases.getById(params.purchaseId)
   if (!purchase) throw new Error('Purchase not found.')
-  if (!purchase.stockReceived) throw new Error('Cannot return stock for an unreceived purchase.')
+  if (!purchase.stockReceived && purchase.status !== 'partial_received' && purchase.status !== 'partial_return') {
+    throw new Error('Cannot return stock for an unreceived purchase.')
+  }
 
   const pItems = await db.purchaseItems.where('purchaseId').equals(params.purchaseId).toArray()
   const validLines = params.items.filter((i) => i.quantity > 0)
   if (!validLines.length) throw new Error('Enter at least one quantity to return.')
 
+  const settlementMode = params.settlementMode ?? 'immediate'
   const actor = await getActiveActor()
   const now = new Date().toISOString()
 
@@ -2137,7 +2148,9 @@ export async function processPurchaseReturn(params: {
   for (const req of validLines) {
     const pi = pItems.find((x) => x.id === req.purchaseItemId)
     if (!pi) continue
-    const returnable = pi.quantity - pi.returnedQuantity
+    const progress = getPurchaseItemProgress(purchase, pi)
+    const receivedQty = progress.received > 0 ? progress.received : pi.quantity
+    const returnable = Math.max(0, receivedQty - pi.returnedQuantity)
     if (req.quantity > returnable) {
       throw new Error(`Cannot return more than ${returnable} units of ${pi.productName}.`)
     }
@@ -2145,8 +2158,8 @@ export async function processPurchaseReturn(params: {
     if (prod && prod.stock < req.quantity) {
       throw new Error(`Only ${prod.stock} units of ${pi.productName} remain in stock.`)
     }
-    const lineTotal = roundMoney(req.quantity * pi.unitCost)
-    totalAmount = roundMoney(totalAmount + lineTotal)
+    const lineTotal = roundBdt(req.quantity * pi.unitCost)
+    totalAmount = roundBdt(totalAmount + lineTotal)
     returnItems.push({
       productId: pi.productId,
       productName: pi.productName,
@@ -2160,6 +2173,7 @@ export async function processPurchaseReturn(params: {
   }
 
   const retCount = await repositories.returns.count()
+  const isImmediate = settlementMode === 'immediate'
   const returnRecord: ReturnRecord = {
     id: uid('ret'),
     returnNumber: `PRT-${new Date().getFullYear()}-${String(retCount + 1).padStart(4, '0')}`,
@@ -2172,6 +2186,11 @@ export async function processPurchaseReturn(params: {
     totalAmount,
     refundMethod: params.refundMethod,
     reason: params.reason || 'Supplier purchase return',
+    creditNoteStatus: isImmediate ? 'credit_note_received' : 'sent_to_supplier',
+    creditNoteNumber: params.creditNoteNumber?.trim() || undefined,
+    creditNoteApplied: isImmediate,
+    creditNoteConfirmedAt: isImmediate ? now : undefined,
+    creditNoteConfirmedBy: isImmediate ? actor.name : undefined,
     processedBy: actor.name,
     createdAt: now,
   }
@@ -2192,7 +2211,8 @@ export async function processPurchaseReturn(params: {
         const prod = await db.products.get(pi.productId)
         if (prod && !prod.isService) {
           const batches = await db.batches.where('productId').equals(prod.id).toArray()
-          const target = batches.find((b) => b.batchNumber === pi.batchNumber && b.quantity >= req.quantity) ||
+          const target =
+            batches.find((b) => b.batchNumber === pi.batchNumber && b.quantity >= req.quantity) ||
             batches.find((b) => b.quantity >= req.quantity)
           if (target) {
             const nextQty = Math.max(0, target.quantity - req.quantity)
@@ -2214,7 +2234,7 @@ export async function processPurchaseReturn(params: {
             previousStock: prod.stock,
             newStock: Math.max(0, prod.stock - req.quantity),
             unitCost: pi.unitCost,
-            totalValue: roundMoney(req.quantity * pi.unitCost),
+            totalValue: roundBdt(req.quantity * pi.unitCost),
             referenceType: 'return',
             referenceId: returnRecord.id,
             referenceNo: returnRecord.returnNumber,
@@ -2231,30 +2251,32 @@ export async function processPurchaseReturn(params: {
         status: allReturned ? 'returned' : 'partial_return',
       })
 
-      const sup = await db.suppliers.get(purchase.supplierId)
-      if (sup) {
-        await db.suppliers.update(sup.id, {
-          outstandingDue: roundMoney(Math.max(0, sup.outstandingDue - totalAmount)),
-          updatedAt: now,
+      if (isImmediate) {
+        const sup = await db.suppliers.get(purchase.supplierId)
+        if (sup) {
+          await db.suppliers.update(sup.id, {
+            outstandingDue: roundBdt(Math.max(0, sup.outstandingDue - totalAmount)),
+            updatedAt: now,
+          })
+        }
+
+        const payCount = await db.payments.count()
+        await db.payments.add({
+          id: uid('pay'),
+          paymentNumber: `PREF-${new Date().getFullYear()}-${String(payCount + 1).padStart(4, '0')}`,
+          entityType: 'supplier',
+          entityId: purchase.supplierId,
+          entityName: purchase.supplierName,
+          referenceId: purchase.id,
+          referenceNo: returnRecord.returnNumber,
+          direction: 'in',
+          amount: totalAmount,
+          method: params.refundMethod,
+          notes: `Purchase return credit for ${purchase.purchaseNumber}`,
+          recordedBy: actor.name,
+          createdAt: now,
         })
       }
-
-      const payCount = await db.payments.count()
-      await db.payments.add({
-        id: uid('pay'),
-        paymentNumber: `PREF-${new Date().getFullYear()}-${String(payCount + 1).padStart(4, '0')}`,
-        entityType: 'supplier',
-        entityId: purchase.supplierId,
-        entityName: purchase.supplierName,
-        referenceId: purchase.id,
-        referenceNo: returnRecord.returnNumber,
-        direction: 'in',
-        amount: totalAmount,
-        method: params.refundMethod,
-        notes: `Purchase return credit for ${purchase.purchaseNumber}`,
-        recordedBy: actor.name,
-        createdAt: now,
-      })
     }
   )
 
@@ -2262,9 +2284,89 @@ export async function processPurchaseReturn(params: {
     await syncProductFromBatches(pid)
   }
 
-  await logActivity('Purchases', 'Purchase Return', `${returnRecord.returnNumber} — ৳ ${totalAmount.toFixed(2)}`)
+  await logActivity(
+    'Purchases',
+    isImmediate ? 'Purchase Return (Credit Applied)' : 'Purchase Return Dispatched (Pending Credit Note)',
+    `${returnRecord.returnNumber} for ${purchase.purchaseNumber} — ৳ ${totalAmount.toFixed(2)}`
+  )
   await refreshSystemNotifications()
   return returnRecord
+}
+
+/**
+ * Confirms receipt of a Supplier Return Credit Note / Refund / Replacement
+ * and atomically applies the credit to Supplier Outstanding Due exactly once.
+ */
+export async function confirmSupplierReturnCreditNote(params: {
+  returnId: string
+  settlementStatus: Extract<
+    SupplierCreditNoteStatus,
+    'credit_note_received' | 'cash_refunded' | 'replacement_received'
+  >
+  creditNoteNumber?: string
+  notes?: string
+}): Promise<ReturnRecord> {
+  const actor = await getActiveActor()
+  const now = new Date().toISOString()
+  let updatedRecord!: ReturnRecord
+
+  await db.transaction('rw', [db.returns, db.suppliers, db.payments], async () => {
+    const ret = await db.returns.get(params.returnId)
+    if (!ret) throw new Error('Purchase return record not found.')
+    if (ret.returnType !== 'purchase_return') {
+      throw new Error('Only supplier purchase returns can confirm a supplier credit note.')
+    }
+    if (isPurchaseReturnCreditApplied(ret)) {
+      throw new Error(
+        `Credit note for ${ret.returnNumber} has already been confirmed and applied to supplier due.`
+      )
+    }
+
+    const creditNoteNo = params.creditNoteNumber?.trim() || `CN-${ret.returnNumber}`
+    await db.returns.update(ret.id, {
+      creditNoteStatus: params.settlementStatus,
+      creditNoteNumber: creditNoteNo,
+      creditNoteApplied: true,
+      creditNoteConfirmedAt: now,
+      creditNoteConfirmedBy: actor.name,
+      creditNoteNotes: params.notes?.trim() || undefined,
+    })
+
+    const sup = await db.suppliers.get(ret.partyId)
+    if (sup) {
+      await db.suppliers.update(sup.id, {
+        outstandingDue: roundBdt(Math.max(0, sup.outstandingDue - ret.totalAmount)),
+        updatedAt: now,
+      })
+    }
+
+    const payCount = await db.payments.count()
+    await db.payments.add({
+      id: uid('pay'),
+      paymentNumber: `PREF-${new Date().getFullYear()}-${String(payCount + 1).padStart(4, '0')}`,
+      entityType: 'supplier',
+      entityId: ret.partyId,
+      entityName: ret.partyName,
+      referenceId: ret.referenceId,
+      referenceNo: ret.returnNumber,
+      direction: 'in',
+      amount: roundBdt(ret.totalAmount),
+      method: ret.refundMethod,
+      transactionRef: creditNoteNo,
+      notes: `Supplier credit note (${creditNoteNo}) confirmed for ${ret.referenceNo}${params.notes ? ` — ${params.notes}` : ''}`,
+      recordedBy: actor.name,
+      createdAt: now,
+    })
+
+    updatedRecord = (await db.returns.get(ret.id))!
+  })
+
+  await logActivity(
+    'Suppliers',
+    'Confirmed Supplier Credit Note',
+    `${updatedRecord.creditNoteNumber} (${updatedRecord.returnNumber}) for ${updatedRecord.partyName} — ৳ ${updatedRecord.totalAmount.toFixed(2)}`
+  )
+  return updatedRecord
 }
 
 /* ============================================================================
@@ -2590,35 +2692,156 @@ export async function recordSupplierDuePayment(params: {
   method: Exclude<PaymentMethod, 'split'>
   transactionRef?: string
   notes?: string
-}): Promise<void> {
+  allowAdvance?: boolean
+}): Promise<Payment> {
   const sup = await repositories.suppliers.getById(params.supplierId)
   if (!sup) throw new Error('Supplier not found.')
-  if (params.amount <= 0) throw new Error('Payment amount must be greater than 0.')
+  const cleanAmount = roundBdt(Number(params.amount) || 0)
+  if (cleanAmount <= 0) throw new Error('Payment amount must be greater than 0.')
+  if (!params.allowAdvance && cleanAmount > roundBdt(sup.outstandingDue)) {
+    throw new Error(
+      `Payment amount (৳ ${cleanAmount.toFixed(2)}) exceeds outstanding payable due (৳ ${roundBdt(sup.outstandingDue).toFixed(2)}).`
+    )
+  }
+
   const actor = await getActiveActor()
   const now = new Date().toISOString()
-  const payCount = await repositories.payments.count()
+  const year = new Date().getFullYear()
+  let createdPayment!: Payment
 
-  await db.transaction('rw', [db.suppliers, db.payments], async () => {
-    await db.suppliers.update(sup.id, {
-      outstandingDue: roundMoney(Math.max(0, sup.outstandingDue - params.amount)),
+  await db.transaction('rw', [db.suppliers, db.payments, db.settings], async () => {
+    const freshSup = await db.suppliers.get(params.supplierId)
+    if (!freshSup) throw new Error('Supplier not found.')
+    if (!params.allowAdvance && cleanAmount > roundBdt(freshSup.outstandingDue)) {
+      throw new Error(
+        `Payment amount (৳ ${cleanAmount.toFixed(2)}) exceeds outstanding payable due (৳ ${roundBdt(freshSup.outstandingDue).toFixed(2)}).`
+      )
+    }
+
+    const [currentSettings, existingPayments] = await Promise.all([
+      db.settings.get('app_settings'),
+      db.payments.toArray(),
+    ])
+    const regex = new RegExp(`^SPAY-${year}-(\\d+)$`)
+    let maxSeq = Math.max(0, currentSettings?.sequences?.lastPaymentSeq ?? 0)
+    for (const p of existingPayments) {
+      const m = p.paymentNumber.match(regex)
+      if (m) {
+        const parsed = Number.parseInt(m[1], 10)
+        if (Number.isFinite(parsed) && parsed > maxSeq) maxSeq = parsed
+      }
+    }
+    const nextSeq = maxSeq + 1
+    if (currentSettings) {
+      await db.settings.update('app_settings', {
+        sequences: { ...currentSettings.sequences, lastPaymentSeq: nextSeq },
+        updatedAt: now,
+      })
+    }
+
+    await db.suppliers.update(freshSup.id, {
+      outstandingDue: roundBdt(Math.max(0, freshSup.outstandingDue - cleanAmount)),
       updatedAt: now,
     })
-    await db.payments.add({
+
+    createdPayment = {
       id: uid('pay'),
-      paymentNumber: `SPAY-${new Date().getFullYear()}-${String(payCount + 1).padStart(4, '0')}`,
+      paymentNumber: `SPAY-${year}-${String(nextSeq).padStart(4, '0')}`,
       entityType: 'supplier',
-      entityId: sup.id,
-      entityName: sup.name,
+      entityId: freshSup.id,
+      entityName: freshSup.name,
       direction: 'out',
-      amount: roundMoney(params.amount),
+      amount: cleanAmount,
       method: params.method,
-      transactionRef: params.transactionRef,
-      notes: params.notes || 'Supplier due settlement',
+      transactionRef: params.transactionRef?.trim() || undefined,
+      notes: params.notes?.trim() || 'Supplier due settlement',
       recordedBy: actor.name,
       createdAt: now,
-    })
+    }
+    await db.payments.add(createdPayment)
   })
-  await logActivity('Suppliers', 'Supplier Paid', `Paid ৳ ${params.amount.toFixed(2)} to ${sup.name}`)
+
+  await logActivity(
+    'Suppliers',
+    'Supplier Paid',
+    `${createdPayment.paymentNumber} — Paid ৳ ${cleanAmount.toFixed(2)} to ${sup.name} (${params.method})`
+  )
+  return createdPayment
+}
+
+/* ============================================================================
+ * STEP 8 — STOCK POSITION SNAPSHOTS (IMMUTABLE SAVE & COMPARE)
+ * ========================================================================== */
+
+export async function createStockSnapshot(params?: {
+  label?: string
+  notes?: string
+}): Promise<StockSnapshot> {
+  const [products, batches, actor] = await Promise.all([
+    repositories.products.getAll(),
+    repositories.batches.getAll(),
+    getActiveActor(),
+  ])
+  const now = new Date().toISOString()
+  const snapshotDate = toLocalDateKey(now)
+  const year = new Date().getFullYear()
+  const summary = buildStockPositionSummary({ products, batches })
+
+  let snapshot!: StockSnapshot
+  await db.transaction('rw', [db.stockSnapshots, db.settings], async () => {
+    const [currentSettings, existing] = await Promise.all([
+      db.settings.get('app_settings'),
+      db.stockSnapshots.toArray(),
+    ])
+    const { snapshotNumber, nextSeq } = formatNextSnapshotNumber(
+      year,
+      currentSettings?.sequences?.lastSnapshotSeq ?? 0,
+      existing.map((s) => s.snapshotNumber)
+    )
+    if (currentSettings) {
+      await db.settings.update('app_settings', {
+        sequences: { ...currentSettings.sequences, lastSnapshotSeq: nextSeq },
+        updatedAt: now,
+      })
+    }
+
+    snapshot = {
+      id: uid('snp'),
+      snapshotNumber,
+      label: params?.label?.trim() || `Stock Snapshot (${snapshotDate})`,
+      snapshotDate,
+      totalProducts: summary.totalProducts,
+      totalSellableUnits: summary.totalSellableUnits,
+      totalExpiredUnits: summary.totalExpiredUnits,
+      totalDamagedUnits: summary.totalDamagedUnits,
+      totalCostValue: summary.totalCostValue,
+      totalRetailValue: summary.totalRetailValue,
+      totalMrpValue: summary.totalMrpValue,
+      pharmacyUnits: summary.pharmacyUnits,
+      pharmacyCostValue: summary.pharmacyCostValue,
+      nonPharmacyUnits: summary.nonPharmacyUnits,
+      nonPharmacyCostValue: summary.nonPharmacyCostValue,
+      items: summary.items,
+      notes: params?.notes?.trim() || undefined,
+      createdBy: actor.name,
+      createdAt: now,
+    }
+    await db.stockSnapshots.add(snapshot)
+  })
+
+  await logActivity(
+    'Inventory',
+    'Saved Stock Snapshot',
+    `${snapshot.snapshotNumber} "${snapshot.label}" — ${snapshot.totalSellableUnits} units, TP Cost ৳ ${snapshot.totalCostValue.toFixed(2)}`
+  )
+  return snapshot
+}
+
+export async function deleteStockSnapshot(id: string): Promise<void> {
+  const existing = await repositories.stockSnapshots.getById(id)
+  if (!existing) return
+  await repositories.stockSnapshots.delete(id)
+  await logActivity('Inventory', 'Deleted Stock Snapshot', `${existing.snapshotNumber} (${existing.label})`)
 }
 
 export async function createCategory(data: Omit<Category, 'id' | 'slug' | 'createdAt'>): Promise<Category> {

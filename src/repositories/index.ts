@@ -25,6 +25,7 @@ import type {
   SaleItem,
   StaffMember,
   StockMovement,
+  StockSnapshot,
   Supplier,
 } from '@/types'
 
@@ -108,6 +109,7 @@ export const repositories = {
   settings: new DexieRepository<AppSettings>(db.settings),
   requiredItems: new DexieRepository<RequiredItem>(db.requiredItems),
   goodsReceivedNotes: new DexieRepository<GoodsReceivedNote>(db.goodsReceivedNotes),
+  stockSnapshots: new DexieRepository<StockSnapshot>(db.stockSnapshots),
 }
 
 export { db }

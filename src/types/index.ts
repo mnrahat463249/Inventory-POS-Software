@@ -546,6 +546,13 @@ export interface Expense {
   createdAt: string
 }
 
+export type SupplierCreditNoteStatus =
+  | 'pending_dispatch'
+  | 'sent_to_supplier'
+  | 'credit_note_received'
+  | 'cash_refunded'
+  | 'replacement_received'
+
 export interface ReturnRecord {
   id: string
   returnNumber: string
@@ -577,7 +584,52 @@ export interface ReturnRecord {
   totalAmount: number
   refundMethod: Exclude<PaymentMethod, 'split'>
   reason: string
+  creditNoteStatus?: SupplierCreditNoteStatus
+  creditNoteNumber?: string
+  creditNoteApplied?: boolean
+  creditNoteConfirmedAt?: string
+  creditNoteConfirmedBy?: string
+  creditNoteNotes?: string
   processedBy: string
+  createdAt: string
+}
+
+export interface StockSnapshotItem {
+  productId: string
+  productName: string
+  sku: string
+  categoryName: string
+  manufacturer: string
+  productType: ProductClassification
+  unit: string
+  sellableUnits: number
+  expiredUnits: number
+  damagedUnits: number
+  batchCount: number
+  costValue: number
+  retailValue: number
+  mrpValue: number
+}
+
+export interface StockSnapshot {
+  id: string
+  snapshotNumber: string
+  label: string
+  snapshotDate: string
+  totalProducts: number
+  totalSellableUnits: number
+  totalExpiredUnits: number
+  totalDamagedUnits: number
+  totalCostValue: number
+  totalRetailValue: number
+  totalMrpValue: number
+  pharmacyUnits: number
+  pharmacyCostValue: number
+  nonPharmacyUnits: number
+  nonPharmacyCostValue: number
+  items: StockSnapshotItem[]
+  notes?: string
+  createdBy: string
   createdAt: string
 }
 
@@ -663,6 +715,7 @@ export interface AppSettings {
     lastGrnSeq?: number
     lastReturnSeq?: number
     lastPaymentSeq?: number
+    lastSnapshotSeq?: number
   }
   updatedAt: string
 }

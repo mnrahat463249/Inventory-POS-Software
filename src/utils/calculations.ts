@@ -5,6 +5,7 @@ import type {
   BatchAllocation,
   DeliveryStatus,
   Expense,
+  Payment,
   Product,
   ProductClassification,
   Purchase,
@@ -13,6 +14,10 @@ import type {
   ReturnRecord,
   Sale,
   SaleItem,
+  StockMovement,
+  StockSnapshot,
+  StockSnapshotItem,
+  Supplier,
 } from '@/types'
 
 /**
@@ -413,7 +418,7 @@ export interface PeriodFinancialMetrics {
   hasUncategorizedCounterSales: boolean
 }
 
-function toLocalDateKey(iso: string): string {
+export function toLocalDateKey(iso: string): string {
   if (!iso) return ''
   // Date-only strings (e.g. '2026-12-08') are already calendar dates — do not timezone-shift them
   if (iso.length === 10 && /^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso
@@ -2249,5 +2254,652 @@ export function validateDeliveryDispatch(params: {
   }
 
   return { updates, nextStatus, totalDeliveredNow }
+}
+
+/* ============================================================================
+ * STEP 8 — SUPPLIER DUE LEDGER, CREDIT NOTES, DISPOSAL REGISTER & SNAPSHOTS
+ * ========================================================================== */
+
+/**
+ * Backward-compatible check for whether a purchase return's supplier credit
+ * has already been applied to supplier outstanding due.
+ * - Legacy pre-Step-8 returns (creditNoteStatus === undefined) applied credit immediately.
+ * - Step-8 returns explicitly track creditNoteApplied === true/false.
+ */
+export function isPurchaseReturnCreditApplied(ret: Pick<ReturnRecord, 'returnType' | 'creditNoteStatus' | 'creditNoteApplied'>): boolean {
+  if (ret.returnType !== 'purchase_return') return false
+  if (ret.creditNoteApplied !== undefined) return ret.creditNoteApplied
+  if (ret.creditNoteStatus === undefined) return true
+  return (
+    ret.creditNoteStatus === 'credit_note_received' ||
+    ret.creditNoteStatus === 'cash_refunded' ||
+    ret.creditNoteStatus === 'replacement_received'
+  )
+}
+
+export interface SupplierLedgerEntry {
+  id: string
+  date: string
+  type: 'opening' | 'purchase' | 'purchase_payment' | 'due_payment' | 'credit_note'
+  referenceNo: string
+  description: string
+  method?: string
+  debit: number // Increases payable due
+  credit: number // Decreases payable due
+  runningBalance: number
+  paymentRecord?: Payment
+  returnRecord?: ReturnRecord
+}
+
+export interface SupplierDueAging {
+  days0to30: number
+  days31to60: number
+  days61to90: number
+  days90Plus: number
+  totalAgedDue: number
+}
+
+export interface SupplierDueLedgerReport {
+  supplierId: string
+  supplierName: string
+  openingBalance: number
+  totalBilled: number
+  totalPaid: number
+  totalConfirmedCredits: number
+  pendingCreditNotesValue: number
+  pendingCreditNotesCount: number
+  closingBalance: number
+  aging: SupplierDueAging
+  entries: SupplierLedgerEntry[]
+}
+
+/**
+ * Builds the authoritative chronological Supplier Due History running ledger
+ * and credit-term aging summary for a supplier without double-counting payments
+ * or supplier return credit notes.
+ *
+ * Accounting identity:
+ *   Closing Balance = max(0, Opening + Total Billed - Total Paid - Confirmed Credit Notes)
+ */
+export function buildSupplierDueLedger(params: {
+  supplier: Supplier
+  purchases: Purchase[]
+  payments: Payment[]
+  returns: ReturnRecord[]
+  referenceDate?: Date
+}): SupplierDueLedgerReport {
+  const { supplier, purchases, payments, returns, referenceDate = new Date() } = params
+  const supplierPurchases = purchases.filter(
+    (p) => p.supplierId === supplier.id && p.status !== 'draft'
+  )
+  const supplierReturns = returns.filter(
+    (r) => r.returnType === 'purchase_return' && r.partyId === supplier.id
+  )
+  const purchaseReturnNumbers = new Set(supplierReturns.map((r) => r.returnNumber))
+
+  const supplierPayments = payments.filter((p) => {
+    if (p.entityId !== supplier.id) return false
+    // Exclude paired 'in' refund payments generated for purchase returns so credit notes are never double-counted
+    if (p.direction === 'in' && p.referenceNo && purchaseReturnNumbers.has(p.referenceNo)) {
+      return false
+    }
+    return p.entityType === 'purchase' || (p.entityType === 'supplier' && p.direction === 'out')
+  })
+
+  const rawEntries: Omit<SupplierLedgerEntry, 'runningBalance'>[] = []
+
+  const openingBalance = roundBdt(Math.max(0, supplier.openingBalance || 0))
+  if (openingBalance > 0) {
+    rawEntries.push({
+      id: `opening-${supplier.id}`,
+      date: supplier.createdAt,
+      type: 'opening',
+      referenceNo: 'OPENING',
+      description: 'Opening payable balance',
+      debit: openingBalance,
+      credit: 0,
+    })
+  }
+
+  let totalBilled = 0
+  for (const p of supplierPurchases) {
+    const billed = roundBdt(Math.max(0, p.grandTotal))
+    totalBilled = roundBdt(totalBilled + billed)
+    rawEntries.push({
+      id: `pur-${p.id}`,
+      date: p.createdAt,
+      type: 'purchase',
+      referenceNo: p.purchaseNumber,
+      description: `Purchase Order ${p.purchaseNumber}${p.supplierInvoiceNo && p.supplierInvoiceNo !== p.purchaseNumber ? ` (Inv: ${p.supplierInvoiceNo})` : ''}`,
+      debit: billed,
+      credit: 0,
+    })
+  }
+
+  let totalPaid = 0
+  for (const pay of supplierPayments) {
+    const amt = roundBdt(Math.max(0, pay.amount))
+    totalPaid = roundBdt(totalPaid + amt)
+    rawEntries.push({
+      id: `pay-${pay.id}`,
+      date: pay.createdAt,
+      type: pay.entityType === 'purchase' ? 'purchase_payment' : 'due_payment',
+      referenceNo: pay.paymentNumber,
+      description: pay.notes || (pay.referenceNo ? `Payment for ${pay.referenceNo}` : 'Supplier due settlement'),
+      method: pay.method,
+      debit: 0,
+      credit: amt,
+      paymentRecord: pay,
+    })
+  }
+
+  let totalConfirmedCredits = 0
+  let pendingCreditNotesValue = 0
+  let pendingCreditNotesCount = 0
+
+  for (const ret of supplierReturns) {
+    const amt = roundBdt(Math.max(0, ret.totalAmount))
+    if (isPurchaseReturnCreditApplied(ret)) {
+      totalConfirmedCredits = roundBdt(totalConfirmedCredits + amt)
+      rawEntries.push({
+        id: `ret-${ret.id}`,
+        date: ret.creditNoteConfirmedAt || ret.createdAt,
+        type: 'credit_note',
+        referenceNo: ret.creditNoteNumber || ret.returnNumber,
+        description: `Supplier Return Credit (${ret.returnNumber} / ${ret.referenceNo}): ${ret.reason}`,
+        method: ret.creditNoteStatus || ret.refundMethod,
+        debit: 0,
+        credit: amt,
+        returnRecord: ret,
+      })
+    } else {
+      pendingCreditNotesValue = roundBdt(pendingCreditNotesValue + amt)
+      pendingCreditNotesCount += 1
+    }
+  }
+
+  // Sort chronologically (opening first when timestamps match)
+  const typeOrder: Record<SupplierLedgerEntry['type'], number> = {
+    opening: 0,
+    purchase: 1,
+    purchase_payment: 2,
+    credit_note: 3,
+    due_payment: 4,
+  }
+  rawEntries.sort((a, b) => {
+    const cmp = a.date.localeCompare(b.date)
+    if (cmp !== 0) return cmp
+    return typeOrder[a.type] - typeOrder[b.type]
+  })
+
+  let running = 0
+  const entries: SupplierLedgerEntry[] = rawEntries.map((e) => {
+    running = roundBdt(Math.max(0, running + e.debit - e.credit))
+    return { ...e, runningBalance: running }
+  })
+
+  const closingBalance = roundBdt(
+    Math.max(0, openingBalance + totalBilled - totalPaid - totalConfirmedCredits)
+  )
+
+  // FIFO due aging across unpaid purchase invoices + opening balance
+  const refDay = startOfDay(referenceDate)
+  const dueBuckets: { ageDays: number; amount: number }[] = []
+  if (openingBalance > 0) {
+    const d = parseDateSafe(supplier.createdAt)
+    dueBuckets.push({
+      ageDays: d ? Math.max(0, differenceInDays(refDay, startOfDay(d))) : 0,
+      amount: openingBalance,
+    })
+  }
+  const sortedPurchases = [...supplierPurchases].sort((a, b) =>
+    (a.purchaseDate || a.createdAt).localeCompare(b.purchaseDate || b.createdAt)
+  )
+  for (const p of sortedPurchases) {
+    const d = parseDateSafe(p.purchaseDate || p.createdAt)
+    dueBuckets.push({
+      ageDays: d ? Math.max(0, differenceInDays(refDay, startOfDay(d))) : 0,
+      amount: roundBdt(Math.max(0, p.grandTotal)),
+    })
+  }
+
+  // Apply total credits + payments FIFO against oldest obligations
+  let creditsToApply = roundBdt(totalPaid + totalConfirmedCredits)
+  const aging: SupplierDueAging = {
+    days0to30: 0,
+    days31to60: 0,
+    days61to90: 0,
+    days90Plus: 0,
+    totalAgedDue: 0,
+  }
+
+  for (const bucket of dueBuckets) {
+    let remaining = bucket.amount
+    if (creditsToApply > 0) {
+      const settled = Math.min(remaining, creditsToApply)
+      remaining = roundBdt(remaining - settled)
+      creditsToApply = roundBdt(creditsToApply - settled)
+    }
+    if (remaining <= 0) continue
+
+    if (bucket.ageDays <= 30) aging.days0to30 = roundBdt(aging.days0to30 + remaining)
+    else if (bucket.ageDays <= 60) aging.days31to60 = roundBdt(aging.days31to60 + remaining)
+    else if (bucket.ageDays <= 90) aging.days61to90 = roundBdt(aging.days61to90 + remaining)
+    else aging.days90Plus = roundBdt(aging.days90Plus + remaining)
+  }
+  aging.totalAgedDue = roundBdt(
+    aging.days0to30 + aging.days31to60 + aging.days61to90 + aging.days90Plus
+  )
+
+  return {
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    openingBalance,
+    totalBilled,
+    totalPaid,
+    totalConfirmedCredits,
+    pendingCreditNotesValue,
+    pendingCreditNotesCount,
+    closingBalance,
+    aging,
+    entries,
+  }
+}
+
+export interface DisposalRegisterRow {
+  id: string
+  date: string
+  source: 'damaged_writeoff' | 'expired_writeoff' | 'quarantined_batch' | 'expired_batch'
+  productId: string
+  productName: string
+  sku: string
+  batchNumber: string
+  expiryDate?: string
+  quantity: number
+  unitCost: number
+  lossValue: number
+  referenceNo?: string
+  reason: string
+  recordedBy: string
+}
+
+export interface DisposalRegisterSummary {
+  rows: DisposalRegisterRow[]
+  totalUnits: number
+  totalLossValue: number
+  damagedUnits: number
+  damagedLossValue: number
+  expiredUnits: number
+  expiredLossValue: number
+}
+
+/**
+ * Builds the Expire & Damage Disposal Register from damaged/expired stock movements
+ * and any currently quarantined expired/damaged batches (avoiding double-counting).
+ */
+export function buildDisposalRegister(params: {
+  stockMovements: StockMovement[]
+  batches: Batch[]
+  referenceDate?: Date
+}): DisposalRegisterSummary {
+  const { stockMovements, batches } = params
+  const rows: DisposalRegisterRow[] = []
+  const batchIdsInMovements = new Set<string>()
+
+  for (const m of stockMovements) {
+    if (m.type !== 'damaged' && m.type !== 'expired') continue
+    if (m.batchId) batchIdsInMovements.add(m.batchId)
+    const qty = Math.abs(m.quantityChange)
+    // GRN damaged-on-arrival logs quantityChange=0 with totalValue=damagedCostTotal
+    const derivedQty =
+      qty > 0 ? qty : m.unitCost > 0 ? Math.round(m.totalValue / m.unitCost) : 0
+    if (derivedQty <= 0 && m.totalValue <= 0) continue
+
+    rows.push({
+      id: `mov-${m.id}`,
+      date: m.createdAt,
+      source: m.type === 'damaged' ? 'damaged_writeoff' : 'expired_writeoff',
+      productId: m.productId,
+      productName: m.productName,
+      sku: m.sku,
+      batchNumber: m.batchNumber || '—',
+      quantity: derivedQty,
+      unitCost: roundBdt(m.unitCost),
+      lossValue: roundBdt(m.totalValue || derivedQty * m.unitCost),
+      referenceNo: m.referenceNo,
+      reason: m.reason || (m.type === 'damaged' ? 'Damaged stock write-off' : 'Expired stock quarantine'),
+      recordedBy: m.performedBy,
+    })
+  }
+
+  for (const b of batches) {
+    if (b.quantity <= 0) continue
+    if (batchIdsInMovements.has(b.id)) continue
+    const isDamaged = b.status === 'damaged'
+    const isExp = b.status === 'expired' || isExpiredDate(b.expiryDate)
+    if (!isDamaged && !isExp) continue
+
+    rows.push({
+      id: `batch-${b.id}`,
+      date: b.updatedAt || b.createdAt,
+      source: isDamaged ? 'quarantined_batch' : 'expired_batch',
+      productId: b.productId,
+      productName: b.productName,
+      sku: b.sku,
+      batchNumber: b.batchNumber,
+      expiryDate: b.expiryDate,
+      quantity: b.quantity,
+      unitCost: roundBdt(b.purchasePrice),
+      lossValue: roundBdt(b.quantity * b.purchasePrice),
+      referenceNo: b.purchaseNumber,
+      reason: isDamaged ? 'Quarantined damaged batch on hand' : `Expired batch on hand (Exp: ${b.expiryDate})`,
+      recordedBy: 'System',
+    })
+  }
+
+  rows.sort((a, b) => b.date.localeCompare(a.date))
+
+  let damagedUnits = 0
+  let damagedLossValue = 0
+  let expiredUnits = 0
+  let expiredLossValue = 0
+
+  for (const r of rows) {
+    if (r.source === 'damaged_writeoff' || r.source === 'quarantined_batch') {
+      damagedUnits += r.quantity
+      damagedLossValue = roundBdt(damagedLossValue + r.lossValue)
+    } else {
+      expiredUnits += r.quantity
+      expiredLossValue = roundBdt(expiredLossValue + r.lossValue)
+    }
+  }
+
+  return {
+    rows,
+    totalUnits: damagedUnits + expiredUnits,
+    totalLossValue: roundBdt(damagedLossValue + expiredLossValue),
+    damagedUnits,
+    damagedLossValue,
+    expiredUnits,
+    expiredLossValue,
+  }
+}
+
+export interface StockPositionSummary {
+  totalProducts: number
+  totalSellableUnits: number
+  totalExpiredUnits: number
+  totalDamagedUnits: number
+  totalCostValue: number
+  totalRetailValue: number
+  totalMrpValue: number
+  pharmacyProducts: number
+  pharmacyUnits: number
+  pharmacyCostValue: number
+  pharmacyRetailValue: number
+  nonPharmacyProducts: number
+  nonPharmacyUnits: number
+  nonPharmacyCostValue: number
+  nonPharmacyRetailValue: number
+  items: StockSnapshotItem[]
+}
+
+/**
+ * Computes authoritative batch-level Stock Position segmented by
+ * Pharmacy vs Non-Pharmacy classification, excluding deleted/service items.
+ */
+export function buildStockPositionSummary(params: {
+  products: Product[]
+  batches: Batch[]
+}): StockPositionSummary {
+  const { products, batches } = params
+  const batchesByProduct = new Map<string, Batch[]>()
+  for (const b of batches) {
+    const list = batchesByProduct.get(b.productId) ?? []
+    list.push(b)
+    batchesByProduct.set(b.productId, list)
+  }
+
+  const items: StockSnapshotItem[] = []
+  let totalSellableUnits = 0
+  let totalExpiredUnits = 0
+  let totalDamagedUnits = 0
+  let totalCostValue = 0
+  let totalRetailValue = 0
+  let totalMrpValue = 0
+  let pharmacyProducts = 0
+  let pharmacyUnits = 0
+  let pharmacyCostValue = 0
+  let pharmacyRetailValue = 0
+  let nonPharmacyProducts = 0
+  let nonPharmacyUnits = 0
+  let nonPharmacyCostValue = 0
+  let nonPharmacyRetailValue = 0
+
+  for (const p of products) {
+    if (p.isService || isProductDeleted(p)) continue
+    const pType = getEffectiveProductType(p)
+    const pBatches = batchesByProduct.get(p.id) ?? []
+
+    let sellableUnits = 0
+    let expiredUnits = 0
+    let damagedUnits = 0
+    let activeBatchCount = 0
+    let costValue = 0
+    let retailValue = 0
+    let mrpValue = 0
+
+    for (const b of pBatches) {
+      if (b.quantity <= 0) continue
+      if (b.status === 'damaged') {
+        damagedUnits += b.quantity
+        continue
+      }
+      if (b.status === 'expired' || isExpiredDate(b.expiryDate)) {
+        expiredUnits += b.quantity
+        continue
+      }
+      if (b.status !== 'active') continue
+
+      activeBatchCount += 1
+      sellableUnits += b.quantity
+      costValue = roundBdt(costValue + b.quantity * b.purchasePrice)
+      retailValue = roundBdt(retailValue + b.quantity * (b.sellingPrice || p.sellingPrice))
+      mrpValue = roundBdt(mrpValue + b.quantity * (b.mrp ?? p.mrp ?? b.sellingPrice ?? p.sellingPrice))
+    }
+
+    items.push({
+      productId: p.id,
+      productName: p.name,
+      sku: p.sku,
+      categoryName: p.categoryName,
+      manufacturer: p.manufacturer,
+      productType: pType,
+      unit: p.unit,
+      sellableUnits,
+      expiredUnits,
+      damagedUnits,
+      batchCount: activeBatchCount,
+      costValue,
+      retailValue,
+      mrpValue,
+    })
+
+    totalSellableUnits += sellableUnits
+    totalExpiredUnits += expiredUnits
+    totalDamagedUnits += damagedUnits
+    totalCostValue = roundBdt(totalCostValue + costValue)
+    totalRetailValue = roundBdt(totalRetailValue + retailValue)
+    totalMrpValue = roundBdt(totalMrpValue + mrpValue)
+
+    if (pType === 'pharmacy') {
+      pharmacyProducts += 1
+      pharmacyUnits += sellableUnits
+      pharmacyCostValue = roundBdt(pharmacyCostValue + costValue)
+      pharmacyRetailValue = roundBdt(pharmacyRetailValue + retailValue)
+    } else {
+      nonPharmacyProducts += 1
+      nonPharmacyUnits += sellableUnits
+      nonPharmacyCostValue = roundBdt(nonPharmacyCostValue + costValue)
+      nonPharmacyRetailValue = roundBdt(nonPharmacyRetailValue + retailValue)
+    }
+  }
+
+  items.sort((a, b) => a.productName.localeCompare(b.productName))
+
+  return {
+    totalProducts: items.length,
+    totalSellableUnits,
+    totalExpiredUnits,
+    totalDamagedUnits,
+    totalCostValue,
+    totalRetailValue,
+    totalMrpValue,
+    pharmacyProducts,
+    pharmacyUnits,
+    pharmacyCostValue,
+    pharmacyRetailValue,
+    nonPharmacyProducts,
+    nonPharmacyUnits,
+    nonPharmacyCostValue,
+    nonPharmacyRetailValue,
+    items,
+  }
+}
+
+export function formatNextSnapshotNumber(
+  year: number,
+  lastSeq: number,
+  existingNumbers: string[]
+): { snapshotNumber: string; nextSeq: number } {
+  const regex = new RegExp(`^SNP-${year}-(\\d+)$`)
+  let maxSeen = Math.max(0, lastSeq)
+  for (const num of existingNumbers) {
+    const match = num.match(regex)
+    if (match) {
+      const parsed = Number.parseInt(match[1], 10)
+      if (Number.isFinite(parsed) && parsed > maxSeen) maxSeen = parsed
+    }
+  }
+  const nextSeq = maxSeen + 1
+  return {
+    snapshotNumber: `SNP-${year}-${String(nextSeq).padStart(4, '0')}`,
+    nextSeq,
+  }
+}
+
+export interface StockSnapshotComparisonRow {
+  productId: string
+  productName: string
+  sku: string
+  productType: ProductClassification
+  unit: string
+  baselineUnits: number
+  targetUnits: number
+  qtyVariance: number
+  baselineCostValue: number
+  targetCostValue: number
+  costValueVariance: number
+  baselineRetailValue: number
+  targetRetailValue: number
+  retailValueVariance: number
+  status: 'increased' | 'decreased' | 'unchanged' | 'added' | 'removed'
+}
+
+export interface StockSnapshotComparisonReport {
+  baselineLabel: string
+  targetLabel: string
+  baselineTotalUnits: number
+  targetTotalUnits: number
+  netQtyVariance: number
+  baselineCostValue: number
+  targetCostValue: number
+  netCostVariance: number
+  changedProductsCount: number
+  rows: StockSnapshotComparisonRow[]
+}
+
+/**
+ * Compares a baseline StockSnapshot against a target StockSnapshot (or live synthetic snapshot)
+ * and calculates exact per-product and aggregate unit & BDT valuation variances.
+ */
+export function compareStockSnapshots(
+  baseline: Pick<StockSnapshot, 'label' | 'items'>,
+  target: Pick<StockSnapshot, 'label' | 'items'>
+): StockSnapshotComparisonReport {
+  const baseMap = new Map(baseline.items.map((i) => [i.productId, i]))
+  const targetMap = new Map(target.items.map((i) => [i.productId, i]))
+  const allIds = new Set([...baseMap.keys(), ...targetMap.keys()])
+
+  const rows: StockSnapshotComparisonRow[] = []
+  let baselineTotalUnits = 0
+  let targetTotalUnits = 0
+  let baselineCostValue = 0
+  let targetCostValue = 0
+  let changedProductsCount = 0
+
+  for (const pid of allIds) {
+    const b = baseMap.get(pid)
+    const t = targetMap.get(pid)
+    const meta = t || b!
+
+    const bUnits = b?.sellableUnits ?? 0
+    const tUnits = t?.sellableUnits ?? 0
+    const qtyVariance = tUnits - bUnits
+
+    const bCost = roundBdt(b?.costValue ?? 0)
+    const tCost = roundBdt(t?.costValue ?? 0)
+    const costValueVariance = roundBdt(tCost - bCost)
+
+    const bRetail = roundBdt(b?.retailValue ?? 0)
+    const tRetail = roundBdt(t?.retailValue ?? 0)
+    const retailValueVariance = roundBdt(tRetail - bRetail)
+
+    let status: StockSnapshotComparisonRow['status'] = 'unchanged'
+    if (!b && t) status = 'added'
+    else if (b && !t) status = 'removed'
+    else if (qtyVariance > 0 || costValueVariance > 0) status = 'increased'
+    else if (qtyVariance < 0 || costValueVariance < 0) status = 'decreased'
+
+    if (status !== 'unchanged') changedProductsCount += 1
+
+    baselineTotalUnits += bUnits
+    targetTotalUnits += tUnits
+    baselineCostValue = roundBdt(baselineCostValue + bCost)
+    targetCostValue = roundBdt(targetCostValue + tCost)
+
+    rows.push({
+      productId: pid,
+      productName: meta.productName,
+      sku: meta.sku,
+      productType: meta.productType,
+      unit: meta.unit,
+      baselineUnits: bUnits,
+      targetUnits: tUnits,
+      qtyVariance,
+      baselineCostValue: bCost,
+      targetCostValue: tCost,
+      costValueVariance,
+      baselineRetailValue: bRetail,
+      targetRetailValue: tRetail,
+      retailValueVariance,
+      status,
+    })
+  }
+
+  rows.sort((a, b) => Math.abs(b.costValueVariance) - Math.abs(a.costValueVariance) || a.productName.localeCompare(b.productName))
+
+  return {
+    baselineLabel: baseline.label,
+    targetLabel: target.label,
+    baselineTotalUnits,
+    targetTotalUnits,
+    netQtyVariance: targetTotalUnits - baselineTotalUnits,
+    baselineCostValue,
+    targetCostValue,
+    netCostVariance: roundBdt(targetCostValue - baselineCostValue),
+    changedProductsCount,
+    rows,
+  }
 }
 

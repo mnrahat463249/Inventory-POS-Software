@@ -39,6 +39,9 @@ export function ExpensesPage() {
   const [catModalOpen, setCatModalOpen] = useState(false)
   const [newCatName, setNewCatName] = useState('')
   const [catFilter, setCatFilter] = useState('all')
+  const [datePreset, setDatePreset] = useState<'all' | 'today' | 'month' | 'custom'>('all')
+  const [customFrom, setCustomFrom] = useState('')
+  const [customTo, setCustomTo] = useState('')
 
   const today = new Date().toISOString().slice(0, 10)
   const monthPrefix = today.slice(0, 7)
@@ -95,10 +98,18 @@ export function ExpensesPage() {
     }
   }
 
-  const filtered = useMemo(
-    () => (catFilter === 'all' ? expenses : expenses.filter((e) => e.categoryId === catFilter)),
-    [expenses, catFilter]
-  )
+  const filtered = useMemo(() => {
+    return expenses.filter((e) => {
+      if (catFilter !== 'all' && e.categoryId !== catFilter) return false
+      if (datePreset === 'today' && e.expenseDate !== today) return false
+      if (datePreset === 'month' && e.expenseDate.slice(0, 7) !== monthPrefix) return false
+      if (datePreset === 'custom') {
+        if (customFrom && e.expenseDate < customFrom) return false
+        if (customTo && e.expenseDate > customTo) return false
+      }
+      return true
+    })
+  }, [expenses, catFilter, datePreset, today, monthPrefix, customFrom, customTo])
 
   const stats = useMemo(() => {
     const daily = expenses
@@ -108,8 +119,9 @@ export function ExpensesPage() {
       .filter((e) => e.expenseDate.slice(0, 7) === monthPrefix)
       .reduce((s, e) => s + e.amount, 0)
     const total = expenses.reduce((s, e) => s + e.amount, 0)
-    return { daily, monthly, total }
-  }, [expenses, today, monthPrefix])
+    const filteredTotal = filtered.reduce((s, e) => s + e.amount, 0)
+    return { daily, monthly, total, filteredTotal }
+  }, [expenses, filtered, today, monthPrefix])
 
   const columns = useMemo<ColumnDef<Expense, unknown>[]>(
     () => [
@@ -211,7 +223,7 @@ export function ExpensesPage() {
         }
       />
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
         <StatCard
           label="Today's Expense"
           value={formatCurrency(stats.daily)}
@@ -219,7 +231,8 @@ export function ExpensesPage() {
           tone="warning"
         />
         <StatCard label="This Month's Expense" value={formatCurrency(stats.monthly)} tone="danger" />
-        <StatCard label="Total Recorded Expenses" value={formatCurrency(stats.total)} tone="neutral" />
+        <StatCard label="Filtered Period Total" value={formatCurrency(stats.filteredTotal)} subtext={`${filtered.length} voucher(s)`} tone="primary" />
+        <StatCard label="All-Time Expenses" value={formatCurrency(stats.total)} tone="neutral" />
       </div>
 
       <DataTable
@@ -227,18 +240,50 @@ export function ExpensesPage() {
         columns={columns}
         searchPlaceholder="Search expenses by title, voucher, category..."
         toolbarRight={
-          <Select
-            value={catFilter}
-            onChange={(e) => setCatFilter(e.target.value)}
-            className="w-44 h-8"
-          >
-            <option value="all">All Categories</option>
-            {categories.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </Select>
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              aria-label="Filter expenses by date"
+              value={datePreset}
+              onChange={(e) => setDatePreset(e.target.value as 'all' | 'today' | 'month' | 'custom')}
+              className="w-36 h-8"
+            >
+              <option value="all">All Dates</option>
+              <option value="today">Today</option>
+              <option value="month">This Month</option>
+              <option value="custom">Custom Range</option>
+            </Select>
+            {datePreset === 'custom' && (
+              <>
+                <Input
+                  type="date"
+                  value={customFrom}
+                  onChange={(e) => setCustomFrom(e.target.value)}
+                  className="w-36 h-8"
+                  aria-label="Expense from date"
+                />
+                <Input
+                  type="date"
+                  value={customTo}
+                  onChange={(e) => setCustomTo(e.target.value)}
+                  className="w-36 h-8"
+                  aria-label="Expense to date"
+                />
+              </>
+            )}
+            <Select
+              aria-label="Filter expenses by category"
+              value={catFilter}
+              onChange={(e) => setCatFilter(e.target.value)}
+              className="w-44 h-8"
+            >
+              <option value="all">All Categories</option>
+              {categories.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </Select>
+          </div>
         }
       />
 
