@@ -4,6 +4,7 @@ import {
   buildItemSalesVelocityAudit,
   calculateCustomerBuyingBehavior,
   calculateLoyaltyPointsEarned,
+  calculateLoyaltyPointsToReverse,
   calculateOrderTotals,
   formatNextOrderNumber,
 } from '../src/utils/calculations'
@@ -362,4 +363,108 @@ test('4. Inventory ItemSales Velocity Audit compares 7d/30d/90d net sales agains
   assert.equal(idle.unitsSold90d, 0)
   assert.equal(idle.daysOfCover, null)
   assert.equal(idle.auditStatus, 'no_recent_sales')
+})
+
+test('5. REQ-29 Loyalty Reversal: full return, partial returns, duplicate prevention, insufficient balance, walk-in, and redeemed/unrelated points preservation', () => {
+  // (a) Full return reverses all earned points for that sale
+  const full = calculateLoyaltyPointsToReverse({
+    saleId: 'sale-1',
+    saleGrandTotal: 1000,
+    priorReturnedTotal: 0,
+    currentReturnTotal: 1000,
+    isFullReturn: true,
+    customerCurrentBalance: 25,
+    loyaltyTransactions: [
+      { referenceId: 'sale-1', type: 'earn', points: 10 },
+      { referenceId: 'sale-other', type: 'earn', points: 15 },
+    ],
+  })
+  assert.equal(full.pointsToReverse, 10)
+  assert.equal(full.nextCustomerBalance, 15) // Preserves unrelated 15 pts
+
+  // (b) Multiple partial returns scale proportionally and never double-reverse
+  const txns: { referenceId?: string; type: 'earn' | 'redeem' | 'return_reversal' | 'manual_adjust'; points: number }[] = [
+    { referenceId: 'sale-2', type: 'earn', points: 10 },
+  ]
+  const partial1 = calculateLoyaltyPointsToReverse({
+    saleId: 'sale-2',
+    saleGrandTotal: 1000,
+    priorReturnedTotal: 0,
+    currentReturnTotal: 300, // 30% -> 3 pts
+    isFullReturn: false,
+    customerCurrentBalance: 10,
+    loyaltyTransactions: txns,
+  })
+  assert.equal(partial1.pointsToReverse, 3)
+  assert.equal(partial1.nextCustomerBalance, 7)
+
+  txns.push({ referenceId: 'sale-2', type: 'return_reversal', points: -3 })
+  const partial2 = calculateLoyaltyPointsToReverse({
+    saleId: 'sale-2',
+    saleGrandTotal: 1000,
+    priorReturnedTotal: 300,
+    currentReturnTotal: 250, // Cumulative 55% -> floor(5.5)=5 -> delta = 5 - 3 = 2 pts
+    isFullReturn: false,
+    customerCurrentBalance: 7,
+    loyaltyTransactions: txns,
+  })
+  assert.equal(partial2.pointsToReverse, 2)
+  assert.equal(partial2.nextCustomerBalance, 5)
+
+  txns.push({ referenceId: 'sale-2', type: 'return_reversal', points: -2 })
+  const finalReturn = calculateLoyaltyPointsToReverse({
+    saleId: 'sale-2',
+    saleGrandTotal: 1000,
+    priorReturnedTotal: 550,
+    currentReturnTotal: 450, // Full return -> remaining 5 pts
+    isFullReturn: true,
+    customerCurrentBalance: 5,
+    loyaltyTransactions: txns,
+  })
+  assert.equal(finalReturn.pointsToReverse, 5)
+  assert.equal(finalReturn.nextCustomerBalance, 0)
+
+  // (c) Duplicate return prevention: once all 10 earned pts are reversed, further calls reverse 0
+  txns.push({ referenceId: 'sale-2', type: 'return_reversal', points: -5 })
+  const dup = calculateLoyaltyPointsToReverse({
+    saleId: 'sale-2',
+    saleGrandTotal: 1000,
+    priorReturnedTotal: 1000,
+    currentReturnTotal: 100,
+    isFullReturn: true,
+    customerCurrentBalance: 50,
+    loyaltyTransactions: txns,
+  })
+  assert.equal(dup.pointsToReverse, 0)
+  assert.equal(dup.nextCustomerBalance, 50)
+
+  // (d) Insufficient loyalty balance (after legitimate redemption) caps at available balance, never negative
+  const capped = calculateLoyaltyPointsToReverse({
+    saleId: 'sale-3',
+    saleGrandTotal: 1000,
+    priorReturnedTotal: 0,
+    currentReturnTotal: 1000,
+    isFullReturn: true,
+    customerCurrentBalance: 3, // Customer redeemed 7 of 10 pts earlier
+    loyaltyTransactions: [
+      { referenceId: 'sale-3', type: 'earn', points: 10 },
+      { referenceId: undefined, type: 'redeem', points: -7 },
+    ],
+  })
+  assert.equal(capped.pointsToReverse, 3)
+  assert.equal(capped.nextCustomerBalance, 0)
+
+  // (e) Non-registered (walk-in) customer reverses 0 points
+  const walkIn = calculateLoyaltyPointsToReverse({
+    saleId: 'sale-4',
+    saleGrandTotal: 1000,
+    priorReturnedTotal: 0,
+    currentReturnTotal: 1000,
+    isFullReturn: true,
+    isDefaultWalkIn: true,
+    customerCurrentBalance: 0,
+    loyaltyTransactions: [{ referenceId: 'sale-4', type: 'earn', points: 10 }],
+  })
+  assert.equal(walkIn.pointsToReverse, 0)
+  assert.equal(walkIn.nextCustomerBalance, 0)
 })

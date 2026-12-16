@@ -3,9 +3,11 @@ import assert from 'node:assert/strict'
 import {
   buildEmployeePerformanceReport,
   calculateEmployeeMonthlyPayroll,
+  calculatePeriodFinancialMetrics,
   DEFAULT_SETUP_MASTERS,
   formatNextPayrollNumber,
   resolveActiveCounters,
+  resolvePosCounter,
 } from '../src/utils/calculations'
 import type { MasterRecord, PayrollRecord, Sale, StaffAttendance, StaffMember } from '../src/types'
 
@@ -45,6 +47,77 @@ test('1. Master SetUp: defaults cover UnitType, Counter, Designation, Company an
   assert.equal(resolved.length, 1)
   assert.equal(resolved[0].id, 'counter-a')
   assert.equal(resolved[0].name, 'Express Counter A')
+
+  // Inactive counter cannot be resolved for new POS sales; falls back to first active counter
+  const posCounter = resolvePosCounter('counter-b', resolved)
+  assert.equal(posCounter.id, 'counter-a')
+
+  // Dashboard metrics respect custom active counters while preserving historical sales from deactivated counters
+  const metrics = calculatePeriodFinancialMetrics({
+    sales: [
+      {
+        id: 's-active',
+        invoiceNumber: 'INV-A',
+        customerId: 'c1',
+        customerName: 'Walk-in',
+        itemsCount: 1,
+        subtotal: 500,
+        discountType: 'fixed',
+        discountValue: 0,
+        discountAmount: 0,
+        insuranceAmount: 0,
+        deliveryCharge: 0,
+        vatRate: 0,
+        vatAmount: 0,
+        grandTotal: 500,
+        paidAmount: 500,
+        dueAmount: 0,
+        changeAmount: 0,
+        paymentMethod: 'cash',
+        paymentStatus: 'paid',
+        status: 'completed',
+        counterId: 'counter-a',
+        counterName: 'Express Counter A',
+        cashierId: 'st-1',
+        cashierName: 'Admin',
+        createdAt: '2026-12-10T10:00:00.000Z',
+      },
+      {
+        id: 's-legacy',
+        invoiceNumber: 'INV-B',
+        customerId: 'c1',
+        customerName: 'Walk-in',
+        itemsCount: 1,
+        subtotal: 300,
+        discountType: 'fixed',
+        discountValue: 0,
+        discountAmount: 0,
+        insuranceAmount: 0,
+        deliveryCharge: 0,
+        vatRate: 0,
+        vatAmount: 0,
+        grandTotal: 300,
+        paidAmount: 300,
+        dueAmount: 0,
+        changeAmount: 0,
+        paymentMethod: 'cash',
+        paymentStatus: 'paid',
+        status: 'completed',
+        counterId: 'counter-b',
+        counterName: 'Closed Counter B',
+        cashierId: 'st-1',
+        cashierName: 'Admin',
+        createdAt: '2026-12-10T11:00:00.000Z',
+      },
+    ],
+    saleItems: [],
+    returns: [],
+    expenses: [],
+    counters: resolved,
+  })
+  assert.equal(metrics.counterBreakdown.length, 2)
+  assert.equal(metrics.counterBreakdown.find((c) => c.counterId === 'counter-a')?.netSalesRevenue, 500)
+  assert.equal(metrics.counterBreakdown.find((c) => c.counterId === 'counter-b')?.netSalesRevenue, 300)
 })
 
 test('2. Payroll numbering generates monotonic PAYR-YYYY-XXXX even after deletions', () => {

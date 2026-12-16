@@ -35,6 +35,7 @@ import {
   useBatches,
   useCustomers,
   useExpenses,
+  useMasterRecords,
   useProducts,
   usePurchases,
   useReturns,
@@ -47,6 +48,7 @@ import {
   calculateBatchInventoryValuation,
   calculateMonthlyFinancialSeries,
   calculatePeriodFinancialMetrics,
+  resolveActiveCounters,
   resolveReturnFinancials,
   roundBdt,
 } from '@/utils/calculations'
@@ -83,6 +85,8 @@ export function DashboardPage() {
   const suppliers = useSuppliers()
   const expenses = useExpenses()
   const settings = useSettings()
+  const counterMasters = useMasterRecords('counter')
+  const activeCounters = useMemo(() => resolveActiveCounters(counterMasters), [counterMasters])
 
   const [preset, setPreset] = useState<DatePreset>('month')
   const [dateFrom, setDateFrom] = useState<string>(() => getPresetRange('month').from)
@@ -109,8 +113,9 @@ export function DashboardPage() {
         expenses,
         dateFrom: effectiveFrom,
         dateTo: effectiveTo,
+        counters: activeCounters,
       }),
-    [sales, saleItems, returns, expenses, effectiveFrom, effectiveTo]
+    [sales, saleItems, returns, expenses, effectiveFrom, effectiveTo, activeCounters]
   )
 
   // Current batch-level inventory valuation & health snapshot

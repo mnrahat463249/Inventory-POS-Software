@@ -65,6 +65,7 @@ import {
   useCustomers,
   useDoctors,
   useDraftSales,
+  useMasterRecords,
   useNotifications,
   usePatients,
   useProducts,
@@ -79,10 +80,10 @@ import {
 } from '@/services/pharmacyService'
 import { usePosStore } from '@/store/usePosStore'
 import {
-  FIVE_COUNTERS,
   calculateItemDiscountAmount,
   calculateSaleTotals,
   isLasaProduct,
+  resolveActiveCounters,
   resolvePosCounter,
   roundBdt,
 } from '@/utils/calculations'
@@ -127,6 +128,8 @@ export function PosPage() {
   const drafts = useDraftSales()
   const notifications = useNotifications()
   const settings = useSettings()
+  const counterMasters = useMasterRecords('counter')
+  const activeCounters = useMemo(() => resolveActiveCounters(counterMasters), [counterMasters])
   const staff = useStaff()
   const { activeStaff } = useActiveStaff()
 
@@ -387,7 +390,10 @@ export function PosPage() {
     [activeCustomers]
   )
 
-  const activeCounter = useMemo(() => resolvePosCounter(selectedCounterId), [selectedCounterId])
+  const activeCounter = useMemo(
+    () => resolvePosCounter(selectedCounterId, activeCounters),
+    [selectedCounterId, activeCounters]
+  )
 
   // Cart Calculations in BDT — strictly delegated to centralized calculations.ts
   const cartLines = useMemo(() => {
@@ -851,7 +857,7 @@ export function PosPage() {
             onChange={(e) => setSelectedCounterId(e.target.value)}
             className="h-8 flex-1 text-xs bg-white"
           >
-            {FIVE_COUNTERS.map((c) => (
+            {activeCounters.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
               </option>

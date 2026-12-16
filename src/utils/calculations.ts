@@ -11,6 +11,7 @@ import type {
   FixedAsset,
   JournalEntry,
   JournalLine,
+  LoyaltyTransaction,
   MasterRecord,
   MasterRecordKind,
   OrderItem,
@@ -489,8 +490,9 @@ export function calculatePeriodFinancialMetrics(params: {
   expenses: Expense[]
   dateFrom?: string
   dateTo?: string
+  counters?: { id: string; name: string }[]
 }): PeriodFinancialMetrics {
-  const { sales, saleItems, returns, expenses, dateFrom, dateTo } = params
+  const { sales, saleItems, returns, expenses, dateFrom, dateTo, counters } = params
 
   const allSalesById = new Map(sales.map((s) => [s.id, s]))
 
@@ -555,9 +557,11 @@ export function calculatePeriodFinancialMetrics(params: {
   const netProfitMargin =
     netSalesRevenue > 0 ? roundBdt((netProfit / netSalesRevenue) * 100) : 0
 
-  // Build 5-counter breakdown + explicit Uncategorized bucket for historical sales without counterId
+  // Build configured counter breakdown + explicit Uncategorized bucket for historical sales without counterId
+  const activeCounterList =
+    counters && counters.length > 0 ? counters : FIVE_COUNTERS.map((c) => ({ id: c.id, name: c.name }))
   const counterMap = new Map<string, CounterBreakdownRow>()
-  for (const c of FIVE_COUNTERS) {
+  for (const c of activeCounterList) {
     counterMap.set(c.id, {
       counterId: c.id,
       counterName: c.name,
@@ -586,7 +590,24 @@ export function calculatePeriodFinancialMetrics(params: {
   }
 
   for (const s of periodSales) {
-    const bucket = s.counterId && counterMap.has(s.counterId) ? counterMap.get(s.counterId)! : uncategorizedRow
+    let bucket: CounterBreakdownRow
+    if (s.counterId) {
+      if (!counterMap.has(s.counterId)) {
+        // Preserve historical sales tagged to a previously active or legacy counter
+        counterMap.set(s.counterId, {
+          counterId: s.counterId,
+          counterName: s.counterName || s.counterId,
+          invoicesCount: 0,
+          quantitySold: 0,
+          netSalesRevenue: 0,
+          tradePriceCost: 0,
+          grossProfit: 0,
+        })
+      }
+      bucket = counterMap.get(s.counterId)!
+    } else {
+      bucket = uncategorizedRow
+    }
     const saleNet = roundBdt(Math.max(0, s.subtotal - s.discountAmount) - (returnSubBySale.get(s.id) ?? 0))
     const saleCost = saleCogsMap.get(s.id) ?? 0
     bucket.invoicesCount += 1
@@ -1216,9 +1237,16 @@ export function calculateExpirySummary(
  * Resolves a valid counter from FIVE_COUNTERS, falling back to Counter 1 for new POS sessions.
  * Never retroactively alters historical sales.
  */
-export function resolvePosCounter(counterId?: string): { id: string; name: string } {
-  const match = FIVE_COUNTERS.find((c) => c.id === counterId)
-  return match ?? FIVE_COUNTERS[0]
+export function resolvePosCounter(
+  counterId?: string,
+  activeCounters?: { id: string; name: string }[]
+): { id: string; name: string } {
+  const list =
+    activeCounters && activeCounters.length > 0
+      ? activeCounters
+      : FIVE_COUNTERS.map((c) => ({ id: c.id, name: c.name }))
+  const match = list.find((c) => c.id === counterId)
+  return match ?? list[0]
 }
 
 /**
@@ -2982,6 +3010,98 @@ export function calculateLoyaltyPointsEarned(
   if (!Number.isFinite(netGrandTotalBdt) || netGrandTotalBdt <= 0) return 0
   if (!Number.isFinite(bdtPerPoint) || bdtPerPoint <= 0) return 0
   return Math.floor(netGrandTotalBdt / bdtPerPoint)
+}
+
+export interface LoyaltyReversalBreakdown {
+  earnedForSale: number
+  previouslyReversedForSale: number
+  remainingReversibleForSale: number
+  targetCumulativeReversal: number
+  pointsToReverse: number
+  nextCustomerBalance: number
+}
+
+/**
+ * Calculates the exact loyalty points to reverse for a customer sales return:
+ * - Only reverses points originally earned on the referenced sale (referenceId === saleId).
+ * - Scales proportionally for partial returns using cumulative returned value so
+ *   multiple partial returns never double-reverse the same earned points.
+ * - Reverses all remaining earned points on a full return.
+ * - Caps reversal at the customer's available loyalty balance so balance never goes negative
+ *   and legitimate redeemed points or unrelated transactions remain untouched.
+ */
+export function calculateLoyaltyPointsToReverse(params: {
+  saleId: string
+  saleGrandTotal: number
+  priorReturnedTotal: number
+  currentReturnTotal: number
+  isFullReturn: boolean
+  isDefaultWalkIn?: boolean
+  customerCurrentBalance: number
+  loyaltyTransactions: Pick<LoyaltyTransaction, 'referenceId' | 'type' | 'points'>[]
+}): LoyaltyReversalBreakdown {
+  const safeBalance = Math.max(0, Math.floor(Number(params.customerCurrentBalance) || 0))
+  if (params.isDefaultWalkIn) {
+    return {
+      earnedForSale: 0,
+      previouslyReversedForSale: 0,
+      remainingReversibleForSale: 0,
+      targetCumulativeReversal: 0,
+      pointsToReverse: 0,
+      nextCustomerBalance: safeBalance,
+    }
+  }
+
+  let earnedForSale = 0
+  let previouslyReversedForSale = 0
+  for (const t of params.loyaltyTransactions) {
+    if (t.referenceId !== params.saleId) continue
+    if (t.type === 'earn' && t.points > 0) {
+      earnedForSale += Math.floor(t.points)
+    } else if (t.type === 'return_reversal') {
+      previouslyReversedForSale += Math.floor(Math.abs(t.points))
+    }
+  }
+
+  const remainingReversibleForSale = Math.max(0, earnedForSale - previouslyReversedForSale)
+  if (earnedForSale <= 0 || remainingReversibleForSale <= 0 || params.currentReturnTotal <= 0) {
+    return {
+      earnedForSale,
+      previouslyReversedForSale,
+      remainingReversibleForSale,
+      targetCumulativeReversal: previouslyReversedForSale,
+      pointsToReverse: 0,
+      nextCustomerBalance: safeBalance,
+    }
+  }
+
+  const saleGrandTotal = Math.max(0, roundBdt(params.saleGrandTotal))
+  const cumulativeReturnedTotal = roundBdt(
+    Math.max(0, params.priorReturnedTotal) + Math.max(0, params.currentReturnTotal)
+  )
+
+  let targetCumulativeReversal: number
+  if (params.isFullReturn || (saleGrandTotal > 0 && cumulativeReturnedTotal >= saleGrandTotal)) {
+    targetCumulativeReversal = earnedForSale
+  } else {
+    const ratio = saleGrandTotal > 0 ? Math.min(1, Math.max(0, cumulativeReturnedTotal / saleGrandTotal)) : 0
+    targetCumulativeReversal = Math.min(earnedForSale, Math.floor(earnedForSale * ratio))
+  }
+
+  const uncappedReversal = Math.max(
+    0,
+    Math.min(remainingReversibleForSale, targetCumulativeReversal - previouslyReversedForSale)
+  )
+  const pointsToReverse = Math.min(safeBalance, uncappedReversal)
+
+  return {
+    earnedForSale,
+    previouslyReversedForSale,
+    remainingReversibleForSale,
+    targetCumulativeReversal,
+    pointsToReverse,
+    nextCustomerBalance: safeBalance - pointsToReverse,
+  }
 }
 
 export interface CustomerMonthlySpendPoint {

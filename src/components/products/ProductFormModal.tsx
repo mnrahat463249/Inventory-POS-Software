@@ -1,18 +1,22 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { ImagePlus, Info, RefreshCw, Trash2, Upload } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button, Input, Label, Modal, Select, Textarea } from '@/components/common/ui'
 import { productSchema, type ProductFormValues } from '@/schemas'
-import { useBrands, useCategories, useProducts, useSettings } from '@/hooks/useData'
+import { useBrands, useCategories, useMasterRecords, useProducts, useSettings } from '@/hooks/useData'
 import { createProduct, updateProduct } from '@/services/pharmacyService'
-import { getEffectiveProductType, validateProductUniqueness } from '@/utils/calculations'
+import {
+  DEFAULT_SETUP_MASTERS,
+  getEffectiveProductType,
+  validateProductUniqueness,
+} from '@/utils/calculations'
 import { generateBarcodeValue } from '@/utils/barcode'
 import { processImageFileToDataUrl } from '@/utils/image'
 import type { Product } from '@/types'
 
-const UNITS = ['tab', 'cap', 'box', 'pack', 'pcs', 'bottle', 'tube', 'strip', 'ml', 'supp', 'visit']
+const FALLBACK_UNITS = ['tab', 'cap', 'box', 'pack', 'pcs', 'bottle', 'tube', 'strip', 'ml', 'supp', 'visit']
 
 export function ProductFormModal({
   open,
@@ -27,6 +31,37 @@ export function ProductFormModal({
   const brands = useBrands()
   const products = useProducts()
   const settings = useSettings()
+  const unitMasters = useMasterRecords('unit_type')
+  const companyMasters = useMasterRecords('company')
+
+  const unitOptions = useMemo(() => {
+    const activeUnits = unitMasters
+      .filter((u) => u.isActive && u.name.trim())
+      .map((u) => u.name.trim())
+    const base = activeUnits.length > 0 ? activeUnits : FALLBACK_UNITS
+    // Preserve previously saved product.unit with exact casing so HTML <select> matches reliably
+    if (product?.unit && !base.includes(product.unit)) {
+      return [product.unit, ...base]
+    }
+    return base
+  }, [unitMasters, product?.unit])
+
+  const companyOptions = useMemo(() => {
+    const activeCompanies = companyMasters
+      .filter((c) => c.isActive && c.name.trim())
+      .map((c) => c.name.trim())
+    const base =
+      activeCompanies.length > 0
+        ? activeCompanies
+        : DEFAULT_SETUP_MASTERS.company.map((c) => c.name)
+    if (
+      product?.manufacturer &&
+      !base.some((c) => c.toLowerCase() === product.manufacturer.toLowerCase())
+    ) {
+      return [product.manufacturer, ...base]
+    }
+    return base
+  }, [companyMasters, product?.manufacturer])
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [imagePreview, setImagePreview] = useState('')
   const [uploading, setUploading] = useState(false)
@@ -133,7 +168,7 @@ export function ProductFormModal({
         sellingPrice: 0,
         mrp: '',
         wholesalePrice: 0,
-        unit: 'tab',
+        unit: unitOptions[0] || 'tab',
         stock: 0,
         minStock: settings?.inventory.lowStockThreshold ?? 15,
         maxStock: '',
@@ -343,8 +378,18 @@ export function ProductFormModal({
             {errors.brand && <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.brand.message}</p>}
           </div>
           <div>
-            <Label>Manufacturer *</Label>
-            <Input {...register('manufacturer')} placeholder="e.g. Beximco Pharmaceuticals Ltd." />
+            <Label htmlFor="prod-manufacturer">Manufacturer / Company *</Label>
+            <Input
+              id="prod-manufacturer"
+              list="pharmacy-companies-list"
+              {...register('manufacturer')}
+              placeholder="e.g. Beximco Pharmaceuticals Ltd."
+            />
+            <datalist id="pharmacy-companies-list">
+              {companyOptions.map((c) => (
+                <option key={c} value={c} />
+              ))}
+            </datalist>
             {errors.manufacturer && (
               <p className="text-[11px] text-[#D94B4B] mt-0.5">{errors.manufacturer.message}</p>
             )}
@@ -382,7 +427,7 @@ export function ProductFormModal({
           <div>
             <Label>Unit *</Label>
             <Select {...register('unit')}>
-              {UNITS.map((u) => (
+              {unitOptions.map((u) => (
                 <option key={u} value={u}>
                   {u}
                 </option>

@@ -6,6 +6,7 @@ import {
   calculateDailyCashDrawerSummary,
   calculateEmployeeMonthlyPayroll,
   calculateLoyaltyPointsEarned,
+  calculateLoyaltyPointsToReverse,
   calculateOrderTotals,
   calculateReturnLineBreakdown,
   calculateSaleTotals,
@@ -1374,9 +1375,21 @@ export async function processSaleReturn(params: {
     createdAt: now,
   }
 
+  let loyaltyPointsReversed = 0
+
   await db.transaction(
     'rw',
-    [db.returns, db.sales, db.saleItems, db.batches, db.products, db.stockMovements, db.customers, db.payments],
+    [
+      db.returns,
+      db.sales,
+      db.saleItems,
+      db.batches,
+      db.products,
+      db.stockMovements,
+      db.customers,
+      db.payments,
+      db.loyaltyTransactions,
+    ],
     async () => {
       await db.returns.add(returnRecord)
 
@@ -1439,11 +1452,44 @@ export async function processSaleReturn(params: {
       const cust = await db.customers.get(sale.customerId)
       if (cust) {
         const creditApplied = cust.outstandingBalance > 0 ? Math.min(cust.outstandingBalance, totalRefund) : 0
-        await db.customers.update(cust.id, {
+        const saleLoyaltyTxns = await db.loyaltyTransactions
+          .where('referenceId')
+          .equals(sale.id)
+          .toArray()
+        const loyaltyReversal = calculateLoyaltyPointsToReverse({
+          saleId: sale.id,
+          saleGrandTotal: sale.grandTotal,
+          priorReturnedTotal: sale.returnedTotal ?? 0,
+          currentReturnTotal: totalRefund,
+          isFullReturn: allReturned,
+          isDefaultWalkIn: cust.isDefaultWalkIn,
+          customerCurrentBalance: cust.loyaltyPoints ?? 0,
+          loyaltyTransactions: saleLoyaltyTxns,
+        })
+
+        const customerPatch: Partial<Customer> = {
           outstandingBalance: roundBdt(Math.max(0, cust.outstandingBalance - creditApplied)),
           totalPurchases: roundBdt(Math.max(0, cust.totalPurchases - totalRefund)),
           updatedAt: now,
-        })
+        }
+        if (loyaltyReversal.pointsToReverse > 0) {
+          customerPatch.loyaltyPoints = loyaltyReversal.nextCustomerBalance
+          loyaltyPointsReversed = loyaltyReversal.pointsToReverse
+          await db.loyaltyTransactions.add({
+            id: uid('loy'),
+            customerId: cust.id,
+            customerName: cust.name,
+            type: 'return_reversal',
+            points: -loyaltyReversal.pointsToReverse,
+            balanceAfter: loyaltyReversal.nextCustomerBalance,
+            referenceId: sale.id,
+            referenceNo: returnRecord.returnNumber,
+            notes: `Loyalty reversal for ${returnRecord.returnNumber} (${sale.invoiceNumber})`,
+            recordedBy: actor.name,
+            createdAt: now,
+          })
+        }
+        await db.customers.update(cust.id, customerPatch)
       }
 
       const payCount = await db.payments.count()
@@ -1472,7 +1518,7 @@ export async function processSaleReturn(params: {
   await logActivity(
     'Sales',
     'Processed Sales Return',
-    `${returnRecord.returnNumber} for ${sale.invoiceNumber} — ৳ ${totalRefund.toFixed(2)} (Net ৳ ${totalRefundSubtotal.toFixed(2)} + VAT ৳ ${totalRefundVat.toFixed(2)})`
+    `${returnRecord.returnNumber} for ${sale.invoiceNumber} — ৳ ${totalRefund.toFixed(2)} (Net ৳ ${totalRefundSubtotal.toFixed(2)} + VAT ৳ ${totalRefundVat.toFixed(2)})${loyaltyPointsReversed > 0 ? ` • Reversed ${loyaltyPointsReversed} loyalty pts` : ''}`
   )
   await refreshSystemNotifications()
   return returnRecord

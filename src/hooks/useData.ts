@@ -91,7 +91,12 @@ export function useDoctors() {
 export function usePrescriptions() {
   return (
     useLiveQuery(
-      () => db.prescriptions.orderBy('createdAt').reverse().toArray(),
+      () =>
+        db.prescriptions
+          .toArray()
+          .then((rows) =>
+            rows.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+          ),
       []
     ) ?? []
   )
