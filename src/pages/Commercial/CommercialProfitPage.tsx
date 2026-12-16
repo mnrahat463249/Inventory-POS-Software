@@ -40,10 +40,13 @@ import {
   calculateCommercialProfitAnalysis,
   calculateCompanyPerformanceBreakdown,
   calculateMonthlyFinancialSeries,
+  calculateProductIntelligence,
   calculateTpMrpComparison,
   isProductDeleted,
+  roundBdt,
 } from '@/utils/calculations'
 import { formatCurrency } from '@/utils/currency'
+import { isExpiredDate } from '@/utils/date'
 import { exportToCsv } from '@/utils/export'
 import { printCommercialProfitReport } from '@/utils/printTemplates'
 import type { ProductClassification } from '@/types'
@@ -95,10 +98,11 @@ export function CommercialProfitPage() {
         sales,
         saleItems,
         products,
+        expenses,
         dateFrom,
         dateTo,
       }),
-    [sales, saleItems, products, dateFrom, dateTo]
+    [sales, saleItems, products, expenses, dateFrom, dateTo]
   )
 
   const slowMovingStock = useMemo(() => {
@@ -106,6 +110,49 @@ export function CommercialProfitPage() {
     return audit
       .filter((r) => r.physicalStock > 0 && (r.auditStatus === 'no_recent_sales' || r.auditStatus === 'overstock_slow'))
       .slice(0, 10)
+  }, [products, batches, sales, saleItems])
+
+  const slowStockChartData = useMemo(() => {
+    const intelSummary = calculateProductIntelligence({ products, batches, sales, saleItems })
+    const tpValueByProduct = new Map<string, number>()
+    for (const b of batches) {
+      if (b.quantity <= 0 || b.status !== 'active' || isExpiredDate(b.expiryDate)) continue
+      tpValueByProduct.set(
+        b.productId,
+        roundBdt((tpValueByProduct.get(b.productId) ?? 0) + b.quantity * b.purchasePrice)
+      )
+    }
+
+    const rows: {
+      productId: string
+      productName: string
+      tiedUpTpValue: number
+      availableUnits: number
+      classification: '90+ Days' | '60+ Days' | '30+ Days'
+    }[] = []
+
+    for (const p of products) {
+      if (p.isService || isProductDeleted(p)) continue
+      const intel = intelSummary.byProductId.get(p.id)
+      if (!intel || intel.availableBatchStock <= 0) continue
+      if (!intel.slowMoving90 && !intel.slowMoving60 && !intel.slowMoving30) continue
+
+      const classification: '90+ Days' | '60+ Days' | '30+ Days' = intel.slowMoving90
+        ? '90+ Days'
+        : intel.slowMoving60
+          ? '60+ Days'
+          : '30+ Days'
+
+      rows.push({
+        productId: p.id,
+        productName: p.name,
+        tiedUpTpValue: tpValueByProduct.get(p.id) ?? roundBdt(intel.availableBatchStock * p.purchasePrice),
+        availableUnits: intel.availableBatchStock,
+        classification,
+      })
+    }
+
+    return rows.sort((a, b) => b.tiedUpTpValue - a.tiedUpTpValue).slice(0, 8)
   }, [products, batches, sales, saleItems])
 
   const handleSelectPreset = (next: Exclude<CommercialPreset, 'custom'>) => {
@@ -771,7 +818,9 @@ export function CommercialProfitPage() {
                         NetSalesBDT: c.netSales,
                         COGS_BDT: c.cogs,
                         GrossProfitBDT: c.grossProfit,
-                        MarginPct: c.grossMarginPct,
+                        GrossMarginPct: c.grossMarginPct,
+                        AllocatedExpenseBDT: c.allocatedExpense,
+                        EstNetProfitAllocatedBDT: c.estimatedNetProfit,
                       })),
                       'company-performance-breakdown.csv'
                     )
@@ -798,7 +847,7 @@ export function CommercialProfitPage() {
 
             <Card className="p-4">
               <h3 className="text-sm font-bold text-[#202B3C] mb-2">
-                Top-Selling Revenue Earners vs. Slow-Moving Stock Risk
+                Top-Selling Revenue Earners
               </h3>
               <div className="h-64">
                 <ResponsiveContainer width="100%" height="100%">
@@ -816,10 +865,52 @@ export function CommercialProfitPage() {
             </Card>
           </div>
 
+          <Card className="p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <div>
+                <h3 className="text-sm font-bold text-[#202B3C]">
+                  Slow-Moving Stock Chart — Top 8 by Tied-Up TP Value (30 / 60 / 90 Days)
+                </h3>
+                <p className="text-[11px] text-[#7B8494]">
+                  Products classified by highest applicable slow-moving threshold (90+ &gt; 60+ &gt; 30+ days unsold) without duplication.
+                </p>
+              </div>
+              <Badge variant="warning">{slowStockChartData.length} item(s) charted</Badge>
+            </div>
+            {slowStockChartData.length === 0 ? (
+              <p className="text-xs text-[#7B8494] py-8 text-center">
+                No products currently meet the 30 / 60 / 90-day slow-moving threshold.
+              </p>
+            ) : (
+              <div className="h-64">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={slowStockChartData}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E5EAF0" />
+                    <XAxis dataKey="productName" tick={{ fontSize: 10, fill: '#7B8494' }} />
+                    <YAxis tick={{ fontSize: 11, fill: '#7B8494' }} />
+                    <Tooltip
+                      formatter={(val: number, _name: string, item: { payload?: { classification?: string; availableUnits?: number } }) => [
+                        `${formatCurrency(val)} (${item.payload?.classification ?? ''} • ${item.payload?.availableUnits ?? 0} units)`,
+                        'Tied-Up TP Value',
+                      ]}
+                    />
+                    <Legend wrapperStyle={{ fontSize: 11 }} />
+                    <Bar dataKey="tiedUpTpValue" name="Tied-Up TP Value (BDT)" fill="#D97706" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
+          </Card>
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <Card className="overflow-x-auto">
-              <div className="px-4 py-2.5 border-b border-[#E5EAF0] font-bold text-xs text-[#202B3C]">
-                Pharmaceutical Company Sales &amp; Profit Table ({companyPerformance.length})
+              <div className="px-4 py-2.5 border-b border-[#E5EAF0]">
+                <div className="font-bold text-xs text-[#202B3C]">
+                  Pharmaceutical Company Sales &amp; Profit Table ({companyPerformance.length})
+                </div>
+                <p className="text-[10px] text-[#7B8494] mt-0.5">
+                  Allocated Expense = Store Operating Expenses × (Company Net Sales / Total Net Sales). Est. Net Profit (Allocated) = Gross Profit − Allocated Expense (pro-rata estimate, not direct company accounting).
+                </p>
               </div>
               <table className="w-full text-left text-xs">
                 <thead className="bg-[#F8FAFC] border-b border-[#E5EAF0]">
@@ -828,13 +919,15 @@ export function CommercialProfitPage() {
                     <th className="p-2.5 font-semibold text-right">Net Units</th>
                     <th className="p-2.5 font-semibold text-right">Net Sales</th>
                     <th className="p-2.5 font-semibold text-right">Gross Profit</th>
-                    <th className="p-2.5 font-semibold text-right">Margin %</th>
+                    <th className="p-2.5 font-semibold text-right">Allocated Expense</th>
+                    <th className="p-2.5 font-semibold text-right">Est. Net Profit (Allocated)</th>
+                    <th className="p-2.5 font-semibold text-right">Gross %</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F1F5F9]">
                   {companyPerformance.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="p-5 text-center text-[#7B8494]">
+                      <td colSpan={7} className="p-5 text-center text-[#7B8494]">
                         No sales in selected date range.
                       </td>
                     </tr>
@@ -845,6 +938,14 @@ export function CommercialProfitPage() {
                         <td className="p-2.5 text-right">{c.netUnitsSold}</td>
                         <td className="p-2.5 text-right font-semibold text-[#328CC6]">{formatCurrency(c.netSales)}</td>
                         <td className="p-2.5 text-right font-bold text-[#299D50]">{formatCurrency(c.grossProfit)}</td>
+                        <td className="p-2.5 text-right text-[#D94B4B]">{formatCurrency(c.allocatedExpense)}</td>
+                        <td
+                          className={`p-2.5 text-right font-bold ${
+                            c.estimatedNetProfit >= 0 ? 'text-[#299D50]' : 'text-[#D94B4B]'
+                          }`}
+                        >
+                          {formatCurrency(c.estimatedNetProfit)}
+                        </td>
                         <td className="p-2.5 text-right">{c.grossMarginPct.toFixed(1)}%</td>
                       </tr>
                     ))
@@ -911,6 +1012,7 @@ export function CommercialProfitPage() {
                   <th className="p-2 text-right">Batch TP</th>
                   <th className="p-2 text-right">Selling Price</th>
                   <th className="p-2 text-right">MRP</th>
+                  <th className="p-2 text-right">Profit With MRP (৳)</th>
                   <th className="p-2 text-right">Sell Margin %</th>
                   <th className="p-2 text-right">MRP Margin %</th>
                 </tr>
@@ -930,6 +1032,13 @@ export function CommercialProfitPage() {
                       {formatCurrency(r.sellingPrice)}
                     </td>
                     <td className="p-2 text-right font-semibold">{formatCurrency(r.mrp)}</td>
+                    <td
+                      className={`p-2 text-right font-bold ${
+                        r.mrpProfitPerUnit >= 0 ? 'text-[#299D50]' : 'text-[#D94B4B]'
+                      }`}
+                    >
+                      {formatCurrency(r.mrpProfitPerUnit)}
+                    </td>
                     <td className="p-2 text-right font-semibold text-[#299D50]">
                       {r.sellingMarginPct.toFixed(1)}%
                     </td>

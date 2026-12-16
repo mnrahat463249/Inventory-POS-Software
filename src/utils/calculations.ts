@@ -3967,20 +3967,28 @@ export interface CompanyPerformanceRow {
   cogs: number
   grossProfit: number
   grossMarginPct: number
+  allocatedExpense: number
+  estimatedNetProfit: number
 }
 
 /**
- * Aggregates real net sales volume, batch-level COGS, gross profit, and margin %
+ * Aggregates real net sales volume, batch-level COGS, gross profit, margin %,
+ * and transparent proportional allocated operating expenses & estimated net profit
  * by pharmaceutical manufacturing company (excluding cancelled invoices and returns).
+ *
+ * Proportional overhead allocation:
+ *   Allocated Expense = Total Operating Expenses × (Company Net Sales / Total Net Sales)
+ *   Estimated Net Profit = Company Gross Profit − Allocated Expense
  */
 export function calculateCompanyPerformanceBreakdown(params: {
   sales: Sale[]
   saleItems: SaleItem[]
   products: Product[]
+  expenses?: Expense[]
   dateFrom?: string
   dateTo?: string
 }): CompanyPerformanceRow[] {
-  const { sales, saleItems, products, dateFrom, dateTo } = params
+  const { sales, saleItems, products, expenses = [], dateFrom, dateTo } = params
   const productMap = new Map(products.map((p) => [p.id, p]))
   const validSales = new Map<string, Sale>()
 
@@ -3990,6 +3998,12 @@ export function calculateCompanyPerformanceBreakdown(params: {
     if (dateFrom && localDate < dateFrom) continue
     if (dateTo && localDate > dateTo) continue
     validSales.set(s.id, s)
+  }
+
+  let totalOperatingExpenses = 0
+  for (const e of expenses) {
+    if (!isIsoInRange(e.expenseDate, dateFrom, dateTo)) continue
+    totalOperatingExpenses = roundBdt(totalOperatingExpenses + Math.max(0, Number(e.amount) || 0))
   }
 
   const companyMap = new Map<
@@ -4034,7 +4048,7 @@ export function calculateCompanyPerformanceBreakdown(params: {
     companyMap.set(companyName, entry)
   }
 
-  return Array.from(companyMap.values())
+  const rows: CompanyPerformanceRow[] = Array.from(companyMap.values())
     .map((c) => {
       const grossProfit = roundBdt(c.netSales - c.cogs)
       const grossMarginPct = c.netSales > 0 ? roundBdt((grossProfit / c.netSales) * 100) : 0
@@ -4046,8 +4060,29 @@ export function calculateCompanyPerformanceBreakdown(params: {
         cogs: c.cogs,
         grossProfit,
         grossMarginPct,
+        allocatedExpense: 0,
+        estimatedNetProfit: grossProfit,
       }
     })
     .sort((a, b) => b.netSales - a.netSales || b.grossProfit - a.grossProfit)
+
+  const totalNetSales = roundBdt(rows.reduce((sum, r) => sum + r.netSales, 0))
+  if (rows.length > 0 && totalNetSales > 0 && totalOperatingExpenses > 0) {
+    let allocatedSum = 0
+    for (const r of rows) {
+      const share = r.netSales > 0 ? r.netSales / totalNetSales : 0
+      r.allocatedExpense = roundBdt(totalOperatingExpenses * share)
+      allocatedSum = roundBdt(allocatedSum + r.allocatedExpense)
+    }
+    const roundingResidual = roundBdt(totalOperatingExpenses - allocatedSum)
+    if (roundingResidual !== 0) {
+      rows[0].allocatedExpense = roundBdt(rows[0].allocatedExpense + roundingResidual)
+    }
+    for (const r of rows) {
+      r.estimatedNetProfit = roundBdt(r.grossProfit - r.allocatedExpense)
+    }
+  }
+
+  return rows
 }
 
