@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Toaster } from 'sonner'
 import { AppRouter } from '@/routes/AppRouter'
+import { OfflineStatusBanner } from '@/components/common/OfflineStatusBanner'
 import { seedDatabaseIfEmpty } from '@/database/seed'
 
 export default function App() {
@@ -49,6 +50,7 @@ export default function App() {
   return (
     <>
       <AppRouter />
+      <OfflineStatusBanner />
       <Toaster position="top-right" richColors closeButton />
     </>
   )
