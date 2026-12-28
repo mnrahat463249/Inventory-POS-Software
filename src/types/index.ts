@@ -720,7 +720,12 @@ export interface StaffMember {
   defaultShift?: string
   status: 'active' | 'inactive'
   permissions: PermissionKey[]
+  /** @deprecated Legacy plaintext PIN retained only for read-only migration compatibility. Never written by new code. */
   pinCode?: string
+  pinHash?: string
+  pinSalt?: string
+  pinKdf?: 'pbkdf2-sha256'
+  pinIterations?: number
   joinedAt: string
   lastActiveAt?: string
 }

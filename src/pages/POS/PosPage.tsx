@@ -151,6 +151,7 @@ export function PosPage() {
     decrementItem,
     removeItem,
     setItemDiscount,
+    clearAllDiscounts,
     clearCart,
     setSelectedCounterId,
     setSelectedCustomerId,
@@ -450,6 +451,15 @@ export function PosPage() {
   const itemDiscountsTotal = saleTotals.itemDiscountsTotal
   const discountAmount = saleTotals.totalDiscountAmount
   const effectiveInsurance = saleTotals.insuranceAmount
+
+  // MEDIUM-03: Automatically clear stale pending discounts when a staff member lacking 'pos.discount' is active.
+  const canApplyDiscount = hasPermission('pos.discount')
+  useEffect(() => {
+    if (activeStaff && !canApplyDiscount && (discountValue > 0 || itemDiscountsTotal > 0)) {
+      clearAllDiscounts()
+      toast.info('Pending POS discounts were cleared because your role does not permit discounts.')
+    }
+  }, [activeStaff, canApplyDiscount, discountValue, itemDiscountsTotal, clearAllDiscounts])
   const vatAmount = saleTotals.vatAmount
   const grandTotal = saleTotals.grandTotal
 
@@ -1017,50 +1027,52 @@ export function PosPage() {
                     </button>
                   </div>
 
-                  {/* Per-Item Discount Control (Fixed ৳ or Percent %) */}
-                  <div className="flex items-center justify-between gap-2 pl-11">
-                    <div className="flex items-center gap-1">
-                      <span className="text-[10px] font-medium text-[#7B8494]">Item Disc:</span>
-                      <select
-                        aria-label={`Item discount type for ${product.name}`}
-                        value={itemDiscountType}
-                        onChange={(e) =>
-                          setItemDiscount(
-                            product.id,
-                            e.target.value as 'fixed' | 'percent',
-                            itemDiscountValue
-                          )
-                        }
-                        className="h-6 rounded border border-[#E5EAF0] bg-[#F8FAFC] px-1 text-[10px] font-semibold text-[#202B3C] focus:outline-none focus:border-[#328CC6]"
-                      >
-                        <option value="fixed">৳</option>
-                        <option value="percent">%</option>
-                      </select>
-                      <input
-                        type="number"
-                        min="0"
-                        max={itemDiscountType === 'percent' ? 100 : grossLine}
-                        step={itemDiscountType === 'percent' ? '1' : '1'}
-                        aria-label={`Item discount value for ${product.name}`}
-                        value={itemDiscountValue === 0 ? '' : itemDiscountValue}
-                        placeholder="0"
-                        onChange={(e) => {
-                          const raw = Number(e.target.value)
-                          setItemDiscount(
-                            product.id,
-                            itemDiscountType,
-                            Number.isFinite(raw) && raw > 0 ? raw : 0
-                          )
-                        }}
-                        className="w-16 h-6 rounded border border-[#E5EAF0] bg-white px-1.5 text-right text-[11px] font-medium text-[#202B3C] focus:outline-none focus:border-[#328CC6]"
-                      />
+                  {/* Per-Item Discount Control (Fixed ৳ or Percent %) — requires pos.discount */}
+                  {hasPermission('pos.discount') && (
+                    <div className="flex items-center justify-between gap-2 pl-11">
+                      <div className="flex items-center gap-1">
+                        <span className="text-[10px] font-medium text-[#7B8494]">Item Disc:</span>
+                        <select
+                          aria-label={`Item discount type for ${product.name}`}
+                          value={itemDiscountType}
+                          onChange={(e) =>
+                            setItemDiscount(
+                              product.id,
+                              e.target.value as 'fixed' | 'percent',
+                              itemDiscountValue
+                            )
+                          }
+                          className="h-6 rounded border border-[#E5EAF0] bg-[#F8FAFC] px-1 text-[10px] font-semibold text-[#202B3C] focus:outline-none focus:border-[#328CC6]"
+                        >
+                          <option value="fixed">৳</option>
+                          <option value="percent">%</option>
+                        </select>
+                        <input
+                          type="number"
+                          min="0"
+                          max={itemDiscountType === 'percent' ? 100 : grossLine}
+                          step={itemDiscountType === 'percent' ? '1' : '1'}
+                          aria-label={`Item discount value for ${product.name}`}
+                          value={itemDiscountValue === 0 ? '' : itemDiscountValue}
+                          placeholder="0"
+                          onChange={(e) => {
+                            const raw = Number(e.target.value)
+                            setItemDiscount(
+                              product.id,
+                              itemDiscountType,
+                              Number.isFinite(raw) && raw > 0 ? raw : 0
+                            )
+                          }}
+                          className="w-16 h-6 rounded border border-[#E5EAF0] bg-white px-1.5 text-right text-[11px] font-medium text-[#202B3C] focus:outline-none focus:border-[#328CC6]"
+                        />
+                      </div>
+                      {itemDiscountAmount > 0 && (
+                        <span className="text-[10px] font-semibold text-[#299D50]">
+                          -{formatCurrency(itemDiscountAmount)}
+                        </span>
+                      )}
                     </div>
-                    {itemDiscountAmount > 0 && (
-                      <span className="text-[10px] font-semibold text-[#299D50]">
-                        -{formatCurrency(itemDiscountAmount)}
-                      </span>
-                    )}
-                  </div>
+                  )}
                 </div>
               )
             }
@@ -1104,20 +1116,22 @@ export function PosPage() {
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setDiscountModalOpen(true)}
-          className={`w-full h-[34px] rounded-md border text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
-            discountAmount > 0 || effectiveInsurance > 0
-              ? 'border-[#328CC6] bg-[#EBF5FB] text-[#328CC6]'
-              : 'border-[#E5EAF0] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[#5A6577]'
-          }`}
-        >
-          <Tag className="h-3.5 w-3.5" />
-          {discountAmount > 0 || effectiveInsurance > 0
-            ? `Discount / Insurance: -${formatCurrency(discountAmount + effectiveInsurance)}`
-            : 'Add Discount / Insurance'}
-        </button>
+        {hasPermission('pos.discount') && (
+          <button
+            type="button"
+            onClick={() => setDiscountModalOpen(true)}
+            className={`w-full h-[34px] rounded-md border text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+              discountAmount > 0 || effectiveInsurance > 0
+                ? 'border-[#328CC6] bg-[#EBF5FB] text-[#328CC6]'
+                : 'border-[#E5EAF0] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[#5A6577]'
+            }`}
+          >
+            <Tag className="h-3.5 w-3.5" />
+            {discountAmount > 0 || effectiveInsurance > 0
+              ? `Discount / Insurance: -${formatCurrency(discountAmount + effectiveInsurance)}`
+              : 'Add Discount / Insurance'}
+          </button>
+        )}
 
         <div className="flex items-center justify-between pt-0.5">
           <label

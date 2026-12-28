@@ -1,5 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks'
 import { repositories, db } from '@/repositories'
+import { useAuthStore } from '@/store/useAuthStore'
+import { evaluateStaffPermission } from '@/utils/authCrypto'
 import type { PermissionKey } from '@/types'
 
 export function useProducts() {
@@ -279,16 +281,19 @@ export function useFiscalYears() {
 }
 
 export function useActiveStaff() {
-  const settings = useSettings()
-  const staff = useStaff()
-  const active =
-    staff.find((s) => s.id === settings?.user.activeStaffId) ?? staff[0]
+  const unlockedStaffId = useAuthStore((s) => s.unlockedStaffId)
+  const staffRaw = useLiveQuery(() => repositories.staff.getAll(), [])
+  const isLoading = staffRaw === undefined
 
+  const active =
+    unlockedStaffId && staffRaw
+      ? staffRaw.find((s) => s.id === unlockedStaffId && s.status === 'active')
+      : undefined
+
+  // Fail-closed permission check: returns false while loading or when staff is missing/inactive.
   const hasPermission = (perm: PermissionKey): boolean => {
-    if (!active) return true
-    if (active.role === 'Super Admin' || active.role === 'Admin') return true
-    return active.permissions.includes(perm)
+    return evaluateStaffPermission(active, perm)
   }
 
-  return { activeStaff: active, hasPermission }
+  return { activeStaff: active, isLoading, hasPermission }
 }

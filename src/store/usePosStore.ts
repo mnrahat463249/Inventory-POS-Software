@@ -28,6 +28,7 @@ interface PosState {
   decrementItem: (productId: string) => void
   removeItem: (productId: string) => void
   setItemDiscount: (productId: string, discountType: 'fixed' | 'percent', discountValue: number) => void
+  clearAllDiscounts: () => void
   clearCart: () => void
   setSelectedCounterId: (counterId: string) => void
   setSelectedCustomerId: (id: string) => void
@@ -151,6 +152,13 @@ export const usePosStore = create<PosState>()(
         }),
 
       setSelectedCounterId: (counterId) => set({ selectedCounterId: counterId }),
+
+      clearAllDiscounts: () =>
+        set((state) => ({
+          discountType: 'fixed',
+          discountValue: 0,
+          cart: state.cart.map((i) => ({ ...i, discountType: 'fixed', discountValue: 0 })),
+        })),
 
       clearCart: () =>
         set({

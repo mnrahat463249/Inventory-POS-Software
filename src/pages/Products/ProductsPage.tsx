@@ -32,6 +32,7 @@ import { DataTable } from '@/components/common/DataTable'
 import { ProductFormModal } from '@/components/products/ProductFormModal'
 import {
   useBatches,
+  useActiveStaff,
   useCategories,
   useProducts,
   useSaleItems,
@@ -67,6 +68,8 @@ export function ProductsPage() {
   const saleItems = useSaleItems()
   const categories = useCategories()
   const settings = useSettings()
+  const { hasPermission } = useActiveStaff()
+  const canManageProducts = hasPermission('products.manage')
   const importInputRef = useRef<HTMLInputElement>(null)
 
   const [viewTab, setViewTab] = useState<ProductViewTab>('all')
@@ -470,32 +473,36 @@ export function ProductsPage() {
                   <Barcode className="h-3.5 w-3.5" />
                 </Button>
               )}
-              <Button
-                size="icon"
-                variant="ghost"
-                title="Edit Product"
-                onClick={() => {
-                  setEditingProduct(p)
-                  setFormOpen(true)
-                }}
-              >
-                <Edit className="h-3.5 w-3.5" />
-              </Button>
-              <Button
-                size="icon"
-                variant="ghost"
-                title="Soft Delete Product"
-                className="text-[#D94B4B] hover:bg-[#FEF2F2]"
-                onClick={() => setDeletingProduct(p)}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </Button>
+              {canManageProducts && (
+                <>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    title="Edit Product"
+                    onClick={() => {
+                      setEditingProduct(p)
+                      setFormOpen(true)
+                    }}
+                  >
+                    <Edit className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    title="Soft Delete Product"
+                    className="text-[#D94B4B] hover:bg-[#FEF2F2]"
+                    onClick={() => setDeletingProduct(p)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                </>
+              )}
             </div>
           )
         },
       },
     ],
-    [intelligence, viewTab, slowWindow, expiryAlertDays]
+    [intelligence, viewTab, slowWindow, expiryAlertDays, canManageProducts]
   )
 
   return (
@@ -506,30 +513,36 @@ export function ProductsPage() {
         breadcrumbs={[{ label: 'Catalog' }, { label: 'Products' }]}
         actions={
           <>
-            <input
-              ref={importInputRef}
-              type="file"
-              accept=".csv,text/csv"
-              className="hidden"
-              onChange={handleImportCsv}
-            />
-            <Button variant="secondary" onClick={() => importInputRef.current?.click()}>
-              <Upload className="h-3.5 w-3.5" />
-              Import CSV
-            </Button>
+            {canManageProducts && (
+              <>
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept=".csv,text/csv"
+                  className="hidden"
+                  onChange={handleImportCsv}
+                />
+                <Button variant="secondary" onClick={() => importInputRef.current?.click()}>
+                  <Upload className="h-3.5 w-3.5" />
+                  Import CSV
+                </Button>
+              </>
+            )}
             <Button variant="secondary" onClick={handleExportCsv}>
               <Download className="h-3.5 w-3.5" />
               Export CSV
             </Button>
-            <Button
-              onClick={() => {
-                setEditingProduct(null)
-                setFormOpen(true)
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add Product
-            </Button>
+            {canManageProducts && (
+              <Button
+                onClick={() => {
+                  setEditingProduct(null)
+                  setFormOpen(true)
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Product
+              </Button>
+            )}
           </>
         }
       />

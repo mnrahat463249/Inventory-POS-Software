@@ -1,4 +1,5 @@
 import { db } from './db'
+import { hashPin } from '@/utils/authCrypto'
 import { createMedicineSvg } from '@/utils/image'
 import type {
   ActivityLog,
@@ -1085,6 +1086,13 @@ async function runSeedIfEmpty(): Promise<void> {
     },
   ]
 
+  const [pin1, pin2, pin3, pin4] = await Promise.all([
+    hashPin('1234'),
+    hashPin('2345'),
+    hashPin('3456'),
+    hashPin('4567'),
+  ])
+
   const staff: StaffMember[] = [
     {
       id: 'staff-01',
@@ -1094,7 +1102,7 @@ async function runSeedIfEmpty(): Promise<void> {
       role: 'Super Admin',
       status: 'active',
       permissions: ROLE_PERMISSIONS['Super Admin'],
-      pinCode: '1234',
+      ...pin1,
       joinedAt: isoOffsetDays(-365),
       lastActiveAt: now,
     },
@@ -1106,7 +1114,7 @@ async function runSeedIfEmpty(): Promise<void> {
       role: 'Pharmacist',
       status: 'active',
       permissions: ROLE_PERMISSIONS['Pharmacist'],
-      pinCode: '2345',
+      ...pin2,
       joinedAt: isoOffsetDays(-220),
       lastActiveAt: isoDateTimeOffsetDays(0, 10, 15),
     },
@@ -1118,7 +1126,7 @@ async function runSeedIfEmpty(): Promise<void> {
       role: 'Cashier',
       status: 'active',
       permissions: ROLE_PERMISSIONS['Cashier'],
-      pinCode: '3456',
+      ...pin3,
       joinedAt: isoOffsetDays(-150),
       lastActiveAt: isoDateTimeOffsetDays(0, 9, 45),
     },
@@ -1130,7 +1138,7 @@ async function runSeedIfEmpty(): Promise<void> {
       role: 'Inventory Manager',
       status: 'active',
       permissions: ROLE_PERMISSIONS['Inventory Manager'],
-      pinCode: '4567',
+      ...pin4,
       joinedAt: isoOffsetDays(-180),
       lastActiveAt: isoDateTimeOffsetDays(-1, 17, 20),
     },

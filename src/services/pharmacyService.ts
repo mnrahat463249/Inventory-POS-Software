@@ -35,6 +35,15 @@ import {
 import { roundMoney } from '@/utils/currency'
 import { isExpiredDate, isExpiringSoonDate } from '@/utils/date'
 import { createMedicineSvg } from '@/utils/image'
+import {
+  classifyStaffAuthRecord,
+  evaluateStaffPermission,
+  hashPin,
+  PBKDF2_ITERATIONS,
+  sanitizeStaffForStorageOrBackup,
+  verifyPinHash,
+} from '@/utils/authCrypto'
+import { useAuthStore } from '@/store/useAuthStore'
 import type {
   Account,
   AccountType,
@@ -71,6 +80,7 @@ import type {
   Payment,
   PaymentMethod,
   PayrollRecord,
+  PermissionKey,
   Prescription,
   Product,
   ProductClassification,
@@ -96,14 +106,46 @@ function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
 }
 
+/**
+ * Resolves the authenticated active staff member STRICTLY from the unlocked session
+ * (`useAuthStore.getState().unlockedStaffId`) — NEVER from `settings.user.activeStaffId` alone.
+ * Fails closed (`undefined`) when the terminal is locked, or when the staff record is missing/inactive.
+ */
+async function getActiveStaffRecord(): Promise<StaffMember | undefined> {
+  const unlockedStaffId = useAuthStore.getState().unlockedStaffId
+  if (!unlockedStaffId) return undefined
+  const member = await repositories.staff.getById(unlockedStaffId)
+  if (!member || member.status !== 'active') return undefined
+  return member
+}
+
+/**
+ * Service-level RBAC enforcement (fail-closed).
+ * Rejects operation if session is locked, staff is missing/inactive, or lacks the required permission.
+ */
+export async function assertActorPermission(permission: PermissionKey): Promise<StaffMember> {
+  const member = await getActiveStaffRecord()
+  if (!evaluateStaffPermission(member, permission)) {
+    throw new Error(
+      `Permission denied: active staff (${member?.role || 'Unauthenticated'}) lacks '${permission}'.`
+    )
+  }
+  return member!
+}
+
 async function getActiveActor(): Promise<{ id: string; name: string; role: StaffRole }> {
-  const settings = await repositories.settings.getById('app_settings')
-  const staffId = settings?.user.activeStaffId || 'staff-01'
-  const member = await repositories.staff.getById(staffId)
+  const member = await getActiveStaffRecord()
+  if (member) {
+    return {
+      id: member.id,
+      name: member.name,
+      role: member.role,
+    }
+  }
   return {
-    id: member?.id || 'staff-01',
-    name: member?.name || 'Dr. Mahmudul Hasan',
-    role: member?.role || 'Super Admin',
+    id: 'system',
+    name: 'System',
+    role: 'Super Admin',
   }
 }
 
@@ -305,6 +347,7 @@ function validateNonNegativePrices(input: {
 export async function createProduct(
   input: Omit<Product, 'id' | 'categoryName' | 'createdAt' | 'updatedAt'>
 ): Promise<Product> {
+  await assertActorPermission('products.manage')
   const now = new Date().toISOString()
   const cat = await repositories.categories.getById(input.categoryId)
   const actor = await getActiveActor()
@@ -407,6 +450,7 @@ export async function updateProduct(
   id: string,
   patch: Partial<Omit<Product, 'id' | 'createdAt'>>
 ): Promise<Product> {
+  await assertActorPermission('products.manage')
   const existing = await repositories.products.getById(id)
   if (!existing) throw new Error('Product not found.')
 
@@ -515,6 +559,7 @@ export async function updateProduct(
  * Soft-deletes a product while preserving all batches, sales, purchases, and audit history.
  */
 export async function deleteProduct(id: string): Promise<void> {
+  await assertActorPermission('products.manage')
   const existing = await repositories.products.getById(id)
   if (!existing || isProductDeleted(existing)) return
   const now = new Date().toISOString()
@@ -531,6 +576,7 @@ export async function deleteProduct(id: string): Promise<void> {
  * Restores a previously soft-deleted product and re-syncs stock from its intact batches.
  */
 export async function restoreProduct(id: string): Promise<Product> {
+  await assertActorPermission('products.manage')
   const existing = await repositories.products.getById(id)
   if (!existing) throw new Error('Product not found.')
   const now = new Date().toISOString()
@@ -548,6 +594,7 @@ export async function restoreProduct(id: string): Promise<Product> {
 }
 
 export async function updateOverstockMultiplier(multiplier: number): Promise<void> {
+  await assertActorPermission('products.manage')
   const safe = Math.max(1, Math.min(50, Math.round(multiplier)))
   const settings = await repositories.settings.getById('app_settings')
   if (!settings) return
@@ -580,6 +627,7 @@ export async function recordStockAdjustment(params: {
   mrp?: number
   reason: string
 }): Promise<void> {
+  await assertActorPermission('inventory.manage')
   const product = await repositories.products.getById(params.productId)
   if (!product) throw new Error('Product not found.')
   if (product.isService) throw new Error('Services do not hold physical inventory.')
@@ -793,6 +841,7 @@ export async function updateBatchStatus(
   nextStatus: Batch['status'],
   reason?: string
 ): Promise<Batch> {
+  await assertActorPermission('inventory.manage')
   const batch = await repositories.batches.getById(batchId)
   if (!batch) throw new Error('Batch not found.')
 
@@ -900,6 +949,13 @@ export interface CheckoutPayload {
 export async function completePosCheckout(
   payload: CheckoutPayload
 ): Promise<{ sale: Sale; items: SaleItem[] }> {
+  await assertActorPermission('pos.access')
+  const hasAnyDiscount =
+    payload.discountValue > 0 ||
+    payload.items.some((i) => (i.itemDiscountAmount ?? 0) > 0)
+  if (hasAnyDiscount) {
+    await assertActorPermission('pos.discount')
+  }
   if (!payload.items.length) {
     throw new Error('Cart is empty. Add at least one product to checkout.')
   }
@@ -1221,6 +1277,7 @@ export async function updateSaleDelivery(params: {
   requestedStatus?: DeliveryStatus
   dispatchLines?: { saleItemId: string; quantityToDeliver: number }[]
 }): Promise<Sale> {
+  await assertActorPermission('pos.access')
   const sale = await repositories.sales.getById(params.saleId)
   if (!sale) throw new Error('Sale invoice not found.')
 
@@ -1293,6 +1350,7 @@ export async function processSaleReturn(params: {
   refundMethod: Exclude<PaymentMethod, 'split'>
   reason: string
 }): Promise<ReturnRecord> {
+  await assertActorPermission('sales.return')
   const sale = await repositories.sales.getById(params.saleId)
   if (!sale) throw new Error('Sale invoice not found.')
   if (sale.status === 'cancelled') throw new Error('Cannot process a return for a cancelled invoice.')
@@ -1531,6 +1589,7 @@ export async function processSaleReturn(params: {
  * ========================================================================== */
 
 export async function saveDraftSale(draft: Omit<DraftSale, 'id' | 'createdAt' | 'updatedAt'>): Promise<DraftSale> {
+  await assertActorPermission('pos.access')
   const now = new Date().toISOString()
   const record: DraftSale = {
     ...draft,
@@ -1543,6 +1602,7 @@ export async function saveDraftSale(draft: Omit<DraftSale, 'id' | 'createdAt' | 
 }
 
 export async function deleteDraftSale(id: string): Promise<void> {
+  await assertActorPermission('pos.access')
   await repositories.draftSales.delete(id)
 }
 
@@ -1575,6 +1635,7 @@ export interface CreatePurchasePayload {
 }
 
 export async function createPurchase(payload: CreatePurchasePayload): Promise<Purchase> {
+  await assertActorPermission('purchases.manage')
   if (!payload.items.length) throw new Error('Add at least one item to the purchase order.')
 
   const [supplier, settings, actor, existingCount] = await Promise.all([
@@ -1702,6 +1763,7 @@ export async function createPurchase(payload: CreatePurchasePayload): Promise<Pu
 }
 
 export async function confirmDraftPurchaseOrder(purchaseId: string): Promise<Purchase> {
+  await assertActorPermission('purchases.manage')
   const purchase = await repositories.purchases.getById(purchaseId)
   if (!purchase) throw new Error('Purchase order not found.')
   if (purchase.status !== 'draft') {
@@ -1731,6 +1793,7 @@ export async function createGoodsReceivedNote(params: {
   notes?: string
   idempotencyKey?: string
 }): Promise<GoodsReceivedNote> {
+  await assertActorPermission('purchases.manage')
   const purchase = await repositories.purchases.getById(params.purchaseId)
   if (!purchase) throw new Error('Purchase record not found.')
 
@@ -2022,6 +2085,7 @@ export async function createGoodsReceivedNote(params: {
 }
 
 export async function receivePurchaseStock(purchaseId: string): Promise<GoodsReceivedNote> {
+  await assertActorPermission('purchases.manage')
   const purchase = await repositories.purchases.getById(purchaseId)
   if (!purchase) throw new Error('Purchase record not found.')
   if (purchase.stockReceived) {
@@ -2073,6 +2137,7 @@ export async function saveRequiredItem(input: {
   estimatedUnitCost?: number
   notes?: string
 }): Promise<RequiredItem> {
+  await assertActorPermission('inventory.manage')
   const cleanName = input.productName.trim()
   if (!cleanName) throw new Error('Item name is required.')
   const qty = Math.max(1, Math.floor(Number(input.requestedQuantity) || 1))
@@ -2140,10 +2205,12 @@ export async function updateRequiredItemStatus(
   id: string,
   status: RequiredItemWorkflowStatus
 ): Promise<void> {
+  await assertActorPermission('inventory.manage')
   await db.requiredItems.update(id, { status, updatedAt: new Date().toISOString() })
 }
 
 export async function deleteRequiredItem(id: string): Promise<void> {
+  await assertActorPermission('inventory.manage')
   await db.requiredItems.delete(id)
 }
 
@@ -2158,6 +2225,7 @@ export async function generatePurchaseOrderFromRequiredItems(params: {
     unitCost?: number
   }[]
 }): Promise<Purchase> {
+  await assertActorPermission('purchases.manage')
   const catalogLines = params.items.filter((i) => i.productId && i.quantity > 0)
   if (!catalogLines.length) {
     throw new Error('Select at least one catalog product with a positive quantity to generate a Purchase Order.')
@@ -2220,6 +2288,7 @@ export async function processPurchaseReturn(params: {
   settlementMode?: 'pending_credit' | 'immediate'
   creditNoteNumber?: string
 }): Promise<ReturnRecord> {
+  await assertActorPermission('purchases.manage')
   const purchase = await repositories.purchases.getById(params.purchaseId)
   if (!purchase) throw new Error('Purchase not found.')
   if (!purchase.stockReceived && purchase.status !== 'partial_received' && purchase.status !== 'partial_return') {
@@ -2399,6 +2468,7 @@ export async function confirmSupplierReturnCreditNote(params: {
   creditNoteNumber?: string
   notes?: string
 }): Promise<ReturnRecord> {
+  await assertActorPermission('purchases.manage')
   const actor = await getActiveActor()
   const now = new Date().toISOString()
   let updatedRecord!: ReturnRecord
@@ -2472,6 +2542,7 @@ export async function createCustomer(
     'id' | 'customerCode' | 'outstandingBalance' | 'totalPurchases' | 'totalOrders' | 'status' | 'createdAt' | 'updatedAt'
   > & { status?: Customer['status'] }
 ): Promise<Customer> {
+  await assertActorPermission('customers.manage')
   const now = new Date().toISOString()
   const count = await repositories.customers.count()
   const customer: Customer = {
@@ -2491,6 +2562,7 @@ export async function createCustomer(
 }
 
 export async function updateCustomer(id: string, patch: Partial<Customer>): Promise<void> {
+  await assertActorPermission('customers.manage')
   const now = new Date().toISOString()
   await repositories.customers.update(id, { ...patch, updatedAt: now })
   if (patch.name) {
@@ -2503,6 +2575,7 @@ export async function updateCustomer(id: string, patch: Partial<Customer>): Prom
 }
 
 export async function deleteCustomer(id: string): Promise<{ archived: boolean }> {
+  await assertActorPermission('customers.manage')
   const cust = await repositories.customers.getById(id)
   if (cust?.isDefaultWalkIn) throw new Error('Default Walk-in Customer cannot be deleted.')
   const [salesCount, patientsCount] = await Promise.all([
@@ -2533,6 +2606,7 @@ export async function deleteCustomer(id: string): Promise<{ archived: boolean }>
 export async function createPatient(
   data: Omit<Patient, 'id' | 'patientCode' | 'linkedCustomerName' | 'status' | 'createdAt' | 'updatedAt'>
 ): Promise<Patient> {
+  await assertActorPermission('patients.view_medical')
   const customer = await repositories.customers.getById(data.linkedCustomerId)
   if (!customer) throw new Error('Selected linked customer not found.')
   const now = new Date().toISOString()
@@ -2552,6 +2626,7 @@ export async function createPatient(
 }
 
 export async function updatePatient(id: string, patch: Partial<Patient>): Promise<void> {
+  await assertActorPermission('patients.view_medical')
   const nextPatch: Partial<Patient> = { ...patch, updatedAt: new Date().toISOString() }
   if (patch.linkedCustomerId) {
     const cust = await repositories.customers.getById(patch.linkedCustomerId)
@@ -2562,6 +2637,7 @@ export async function updatePatient(id: string, patch: Partial<Patient>): Promis
 }
 
 export async function deleteOrArchivePatient(id: string): Promise<{ archived: boolean }> {
+  await assertActorPermission('patients.view_medical')
   const pat = await repositories.patients.getById(id)
   if (!pat) return { archived: false }
   const [salesCount, rxCount] = await Promise.all([
@@ -2588,6 +2664,7 @@ export async function deleteOrArchivePatient(id: string): Promise<{ archived: bo
 export async function createDoctor(
   data: Omit<Doctor, 'id' | 'doctorCode' | 'createdAt' | 'updatedAt'>
 ): Promise<Doctor> {
+  await assertActorPermission('patients.view_medical')
   const now = new Date().toISOString()
   const count = await repositories.doctors.count()
   const doctor: Doctor = {
@@ -2603,11 +2680,13 @@ export async function createDoctor(
 }
 
 export async function updateDoctor(id: string, patch: Partial<Doctor>): Promise<void> {
+  await assertActorPermission('patients.view_medical')
   await repositories.doctors.update(id, { ...patch, updatedAt: new Date().toISOString() })
   await logActivity('Doctors', 'Updated Doctor', patch.name || id)
 }
 
 export async function deleteDoctor(id: string): Promise<void> {
+  await assertActorPermission('patients.view_medical')
   const doc = await repositories.doctors.getById(id)
   await repositories.doctors.delete(id)
   await logActivity('Doctors', 'Deleted Doctor', doc?.name || id)
@@ -2619,6 +2698,7 @@ export async function createPrescription(
     'id' | 'prescriptionCode' | 'customerName' | 'patientName' | 'createdAt' | 'updatedAt'
   >
 ): Promise<Prescription> {
+  await assertActorPermission('patients.view_medical')
   const [cust, pat, count] = await Promise.all([
     repositories.customers.getById(data.customerId),
     data.patientId ? repositories.patients.getById(data.patientId) : Promise.resolve(undefined),
@@ -2645,6 +2725,7 @@ export async function createPrescription(
 }
 
 export async function updatePrescription(id: string, patch: Partial<Prescription>): Promise<void> {
+  await assertActorPermission('patients.view_medical')
   const next: Partial<Prescription> = { ...patch, updatedAt: new Date().toISOString() }
   if (patch.customerId) {
     const cust = await repositories.customers.getById(patch.customerId)
@@ -2659,6 +2740,7 @@ export async function updatePrescription(id: string, patch: Partial<Prescription
 }
 
 export async function deletePrescription(id: string): Promise<void> {
+  await assertActorPermission('patients.view_medical')
   const rx = await repositories.prescriptions.getById(id)
   await repositories.prescriptions.delete(id)
   await logActivity('Prescriptions', 'Deleted Prescription', rx?.prescriptionCode || id)
@@ -2667,6 +2749,7 @@ export async function deletePrescription(id: string): Promise<void> {
 export async function createBrand(
   data: Omit<Brand, 'id' | 'createdAt'>
 ): Promise<Brand> {
+  await assertActorPermission('products.manage')
   const dup = (await repositories.brands.getAll()).find(
     (b) => b.name.toLowerCase() === data.name.trim().toLowerCase()
   )
@@ -2683,6 +2766,7 @@ export async function createBrand(
 }
 
 export async function updateBrand(id: string, patch: Partial<Brand>): Promise<void> {
+  await assertActorPermission('products.manage')
   const existing = await repositories.brands.getById(id)
   await repositories.brands.update(id, patch)
   if (existing && patch.name && patch.name !== existing.name) {
@@ -2695,6 +2779,7 @@ export async function updateBrand(id: string, patch: Partial<Brand>): Promise<vo
 }
 
 export async function deleteBrand(id: string): Promise<void> {
+  await assertActorPermission('products.manage')
   const brand = await repositories.brands.getById(id)
   if (!brand) return
   const linked = await db.products.where('brand').equals(brand.name).count()
@@ -2720,6 +2805,7 @@ export async function recordCustomerDuePayment(params: {
   transactionRef?: string
   notes?: string
 }): Promise<void> {
+  await assertActorPermission('customers.manage')
   const cust = await repositories.customers.getById(params.customerId)
   if (!cust) throw new Error('Customer not found.')
   if (params.amount <= 0) throw new Error('Payment amount must be greater than 0.')
@@ -2753,6 +2839,7 @@ export async function recordCustomerDuePayment(params: {
 export async function createSupplier(
   data: Omit<Supplier, 'id' | 'outstandingDue' | 'totalSupplied' | 'totalOrders' | 'createdAt' | 'updatedAt'>
 ): Promise<Supplier> {
+  await assertActorPermission('suppliers.manage')
   const now = new Date().toISOString()
   const supplier: Supplier = {
     ...data,
@@ -2769,11 +2856,13 @@ export async function createSupplier(
 }
 
 export async function updateSupplier(id: string, patch: Partial<Supplier>): Promise<void> {
+  await assertActorPermission('suppliers.manage')
   await repositories.suppliers.update(id, { ...patch, updatedAt: new Date().toISOString() })
   await logActivity('Suppliers', 'Updated Supplier', `${patch.name || id}`)
 }
 
 export async function deleteSupplier(id: string): Promise<void> {
+  await assertActorPermission('suppliers.manage')
   const sup = await repositories.suppliers.getById(id)
   await repositories.suppliers.delete(id)
   await logActivity('Suppliers', 'Deleted Supplier', sup?.name || id)
@@ -2787,6 +2876,7 @@ export async function recordSupplierDuePayment(params: {
   notes?: string
   allowAdvance?: boolean
 }): Promise<Payment> {
+  await assertActorPermission('suppliers.manage')
   const sup = await repositories.suppliers.getById(params.supplierId)
   if (!sup) throw new Error('Supplier not found.')
   const cleanAmount = roundBdt(Number(params.amount) || 0)
@@ -2870,6 +2960,7 @@ export async function createStockSnapshot(params?: {
   label?: string
   notes?: string
 }): Promise<StockSnapshot> {
+  await assertActorPermission('inventory.manage')
   const [products, batches, actor] = await Promise.all([
     repositories.products.getAll(),
     repositories.batches.getAll(),
@@ -2931,6 +3022,7 @@ export async function createStockSnapshot(params?: {
 }
 
 export async function deleteStockSnapshot(id: string): Promise<void> {
+  await assertActorPermission('inventory.manage')
   const existing = await repositories.stockSnapshots.getById(id)
   if (!existing) return
   await repositories.stockSnapshots.delete(id)
@@ -2953,6 +3045,7 @@ export async function createOrder(params: {
   paymentMethod?: Exclude<PaymentMethod, 'split'>
   notes?: string
 }): Promise<Order> {
+  await assertActorPermission('pos.access')
   if (!params.items.length) throw new Error('Add at least one product to the order.')
   const [customer, patient, actor] = await Promise.all([
     repositories.customers.getById(params.customerId),
@@ -3050,6 +3143,7 @@ export async function createOrder(params: {
 }
 
 export async function updateOrderStatus(orderId: string, nextStatus: OrderStatus): Promise<Order> {
+  await assertActorPermission('pos.access')
   const order = await repositories.orders.getById(orderId)
   if (!order) throw new Error('Order not found.')
   if (order.status === 'converted_to_sale') {
@@ -3074,6 +3168,7 @@ export async function convertOrderToSale(params: {
   paymentMethod?: Exclude<PaymentMethod, 'split'>
   additionalPaidAmount?: number
 }): Promise<{ order: Order; sale: Sale }> {
+  await assertActorPermission('pos.access')
   const order = await repositories.orders.getById(params.orderId)
   if (!order) throw new Error('Order not found.')
   if (order.status === 'converted_to_sale') {
@@ -3131,6 +3226,7 @@ export async function adjustCustomerLoyaltyPoints(params: {
   referenceNo?: string
   notes?: string
 }): Promise<LoyaltyTransaction> {
+  await assertActorPermission('customers.manage')
   const actor = await getActiveActor()
   const now = new Date().toISOString()
   let txn!: LoyaltyTransaction
@@ -3190,6 +3286,7 @@ export async function adjustCustomerLoyaltyPoints(params: {
  * ========================================================================== */
 
 export async function seedDefaultMasterRecords(kind?: MasterRecordKind): Promise<number> {
+  await assertActorPermission('settings.manage')
   const kinds: MasterRecordKind[] = kind
     ? [kind]
     : ['unit_type', 'counter', 'designation', 'company']
@@ -3228,6 +3325,7 @@ export async function saveMasterRecord(input: {
   description?: string
   isActive?: boolean
 }): Promise<MasterRecord> {
+  await assertActorPermission('settings.manage')
   const cleanName = input.name.trim()
   if (!cleanName) throw new Error('Master record name is required.')
   const now = new Date().toISOString()
@@ -3261,6 +3359,7 @@ export async function saveMasterRecord(input: {
 }
 
 export async function deleteMasterRecord(id: string): Promise<void> {
+  await assertActorPermission('settings.manage')
   const existing = await repositories.masterRecords.getById(id)
   if (!existing) return
   await repositories.masterRecords.delete(id)
@@ -3274,6 +3373,7 @@ export async function recordStaffAttendance(params: {
   shift?: string
   notes?: string
 }): Promise<StaffAttendance> {
+  await assertActorPermission('staff.manage')
   const [member, actor] = await Promise.all([
     repositories.staff.getById(params.staffId),
     getActiveActor(),
@@ -3313,6 +3413,7 @@ export async function generateEmployeePayroll(params: {
   deductions?: number
   notes?: string
 }): Promise<PayrollRecord> {
+  await assertActorPermission('staff.manage')
   const [member, sales, attendance, existingPayrolls, actor] = await Promise.all([
     repositories.staff.getById(params.staffId),
     repositories.sales.getAll(),
@@ -3405,6 +3506,7 @@ export async function disburseEmployeePayroll(params: {
   postToExpense?: boolean
   notes?: string
 }): Promise<PayrollRecord> {
+  await assertActorPermission('staff.manage')
   const actor = await getActiveActor()
   const now = new Date().toISOString()
   let updated!: PayrollRecord
@@ -3471,6 +3573,7 @@ export async function disburseEmployeePayroll(params: {
  * ========================================================================== */
 
 export async function seedDefaultChartOfAccounts(): Promise<number> {
+  await assertActorPermission('reports.view')
   const existingCount = await db.accounts.count()
   if (existingCount > 0) return 0
   const now = new Date().toISOString()
@@ -3499,6 +3602,7 @@ export async function saveAccount(input: {
   description?: string
   isActive?: boolean
 }): Promise<Account> {
+  await assertActorPermission('reports.view')
   const cleanCode = input.code.trim().toUpperCase()
   const cleanName = input.name.trim()
   if (!cleanCode || !cleanName) throw new Error('Account code and name are required.')
@@ -3533,6 +3637,7 @@ export async function createJournalEntry(params: {
   referenceNo?: string
   lines: JournalLine[]
 }): Promise<JournalEntry> {
+  await assertActorPermission('reports.view')
   const desc = params.description.trim()
   if (!desc) throw new Error('Journal entry description is required.')
   const validated = validateJournalEntryLines(params.lines)
@@ -3583,6 +3688,7 @@ export async function createJournalEntry(params: {
 }
 
 export async function reverseJournalEntry(entryId: string, reason?: string): Promise<JournalEntry> {
+  await assertActorPermission('reports.view')
   const original = await repositories.journalEntries.getById(entryId)
   if (!original) throw new Error('Journal entry not found.')
   if (original.status === 'reversed') {
@@ -3623,6 +3729,7 @@ export async function openCashDrawer(params: {
   manualCashOut?: number
   notes?: string
 }): Promise<CashDrawerSession> {
+  await assertActorPermission('reports.view')
   const [existingForDate, payments, expenses, actor] = await Promise.all([
     db.cashDrawers.where('drawerDate').equals(params.drawerDate).first(),
     repositories.payments.getAll(),
@@ -3673,6 +3780,7 @@ export async function closeCashDrawer(params: {
   countedClosingBalance: number
   notes?: string
 }): Promise<CashDrawerSession> {
+  await assertActorPermission('reports.view')
   const [drawer, payments, expenses, actor] = await Promise.all([
     repositories.cashDrawers.getById(params.drawerId),
     repositories.payments.getAll(),
@@ -3726,6 +3834,7 @@ export async function saveFixedAsset(input: {
   accumulatedDepreciation?: number
   notes?: string
 }): Promise<FixedAsset> {
+  await assertActorPermission('reports.view')
   const name = input.name.trim()
   if (!name) throw new Error('Asset name is required.')
   const purchaseCost = roundBdt(Math.max(0, Number(input.purchaseCost) || 0))
@@ -3764,6 +3873,7 @@ export async function saveFixedAsset(input: {
 }
 
 export async function disposeFixedAsset(id: string): Promise<void> {
+  await assertActorPermission('reports.view')
   const existing = await repositories.fixedAssets.getById(id)
   if (!existing) return
   await db.fixedAssets.update(id, { status: 'disposed', updatedAt: new Date().toISOString() })
@@ -3775,6 +3885,7 @@ export async function createFiscalYear(input: {
   startDate: string
   endDate: string
 }): Promise<FiscalYear> {
+  await assertActorPermission('reports.view')
   const name = input.name.trim()
   if (!name) throw new Error('Fiscal year name is required.')
   if (input.endDate < input.startDate) throw new Error('End date must be on or after start date.')
@@ -3792,6 +3903,7 @@ export async function createFiscalYear(input: {
 }
 
 export async function closeFiscalYear(id: string): Promise<FiscalYear> {
+  await assertActorPermission('reports.view')
   const [fy, products, batches, sales, saleItems, customers, suppliers, payments, expenses, fixedAssets, actor] =
     await Promise.all([
       repositories.fiscalYears.getById(id),
@@ -3839,6 +3951,7 @@ export async function closeFiscalYear(id: string): Promise<FiscalYear> {
 }
 
 export async function createCategory(data: Omit<Category, 'id' | 'slug' | 'createdAt'>): Promise<Category> {
+  await assertActorPermission('products.manage')
   const cat: Category = {
     ...data,
     id: uid('cat'),
@@ -3851,6 +3964,7 @@ export async function createCategory(data: Omit<Category, 'id' | 'slug' | 'creat
 }
 
 export async function updateCategory(id: string, patch: Partial<Category>): Promise<void> {
+  await assertActorPermission('products.manage')
   await repositories.categories.update(id, patch)
   if (patch.name) {
     const prods = await db.products.where('categoryId').equals(id).toArray()
@@ -3861,6 +3975,7 @@ export async function updateCategory(id: string, patch: Partial<Category>): Prom
 }
 
 export async function deleteCategory(id: string): Promise<void> {
+  await assertActorPermission('products.manage')
   const linked = await db.products.where('categoryId').equals(id).count()
   if (linked > 0) {
     throw new Error(`Cannot delete category with ${linked} assigned product(s). Reassign products first.`)
@@ -3869,6 +3984,7 @@ export async function deleteCategory(id: string): Promise<void> {
 }
 
 export async function createExpenseCategory(name: string, description = ''): Promise<ExpenseCategory> {
+  await assertActorPermission('expenses.manage')
   const ec: ExpenseCategory = {
     id: uid('expcat'),
     name: name.trim(),
@@ -3882,6 +3998,7 @@ export async function createExpenseCategory(name: string, description = ''): Pro
 export async function createExpense(
   data: Omit<Expense, 'id' | 'expenseNumber' | 'categoryName' | 'createdBy' | 'createdAt'>
 ): Promise<Expense> {
+  await assertActorPermission('expenses.manage')
   const [cat, actor, count] = await Promise.all([
     repositories.expenseCategories.getById(data.categoryId),
     getActiveActor(),
@@ -3901,6 +4018,7 @@ export async function createExpense(
 }
 
 export async function updateExpense(id: string, patch: Partial<Expense>): Promise<void> {
+  await assertActorPermission('expenses.manage')
   if (patch.categoryId) {
     const cat = await repositories.expenseCategories.getById(patch.categoryId)
     if (cat) patch.categoryName = cat.name
@@ -3910,13 +4028,40 @@ export async function updateExpense(id: string, patch: Partial<Expense>): Promis
 }
 
 export async function deleteExpense(id: string): Promise<void> {
+  await assertActorPermission('expenses.manage')
   await repositories.expenses.delete(id)
   await logActivity('Expenses', 'Deleted Expense', id)
 }
 
 export async function createStaffMember(data: Omit<StaffMember, 'id' | 'joinedAt'>): Promise<StaffMember> {
+  await assertActorPermission('staff.manage')
+  let hashed: Pick<StaffMember, 'pinHash' | 'pinSalt' | 'pinKdf' | 'pinIterations'>
+
+  if (data.pinHash || data.pinSalt) {
+    if (classifyStaffAuthRecord(data) !== 'hashed') {
+      throw new Error(
+        `Invalid pre-hashed PIN record. PBKDF2-SHA256 with at least ${PBKDF2_ITERATIONS} iterations is required.`
+      )
+    }
+    hashed = {
+      pinHash: data.pinHash,
+      pinSalt: data.pinSalt,
+      pinKdf: data.pinKdf || 'pbkdf2-sha256',
+      pinIterations: data.pinIterations,
+    }
+  } else {
+    const rawPin = (data.pinCode || '').trim()
+    if (rawPin.length < 4) {
+      throw new Error('A valid login PIN (at least 4 characters) is required when creating a staff account.')
+    }
+    hashed = await hashPin(rawPin)
+  }
+
+  const { pinCode: _discardedPin, ...rest } = data
+  void _discardedPin
   const member: StaffMember = {
-    ...data,
+    ...rest,
+    ...hashed,
     id: uid('staff'),
     joinedAt: toLocalDateKey(new Date().toISOString()),
     lastActiveAt: new Date().toISOString(),
@@ -3927,21 +4072,40 @@ export async function createStaffMember(data: Omit<StaffMember, 'id' | 'joinedAt
 }
 
 export async function updateStaffMember(id: string, patch: Partial<StaffMember>): Promise<void> {
-  await repositories.staff.update(id, patch)
+  await assertActorPermission('staff.manage')
+  const nextPatch: Partial<StaffMember> = { ...patch }
+  if (typeof nextPatch.pinCode === 'string' && nextPatch.pinCode.trim().length > 0) {
+    const hashed = await hashPin(nextPatch.pinCode.trim())
+    Object.assign(nextPatch, hashed)
+  }
+  delete nextPatch.pinCode
+  await db.transaction('rw', db.staff, async () => {
+    const current = await db.staff.get(id)
+    if (!current) throw new Error('Staff account not found.')
+    const merged: StaffMember = { ...current, ...nextPatch }
+    if (nextPatch.pinHash && nextPatch.pinSalt) {
+      delete merged.pinCode
+    }
+    await db.staff.put(merged)
+  })
   await logActivity('Staff', 'Updated Staff', patch.name || id)
 }
 
 export async function deleteStaffMember(id: string): Promise<void> {
-  const settings = await repositories.settings.getById('app_settings')
-  if (settings?.user.activeStaffId === id) {
+  const actor = await assertActorPermission('staff.manage')
+  if (actor.id === id) {
     throw new Error('Cannot delete the currently active staff session.')
   }
   await repositories.staff.delete(id)
 }
 
-export async function switchActiveStaff(staffId: string): Promise<void> {
+/**
+ * Internal helper — NEVER exported directly.
+ * Active staff switching is strictly gated behind PIN verification in `verifyStaffPin()`.
+ */
+async function syncActiveStaffSettings(staffId: string): Promise<void> {
   const member = await repositories.staff.getById(staffId)
-  if (!member) throw new Error('Staff member not found.')
+  if (!member || member.status !== 'active') throw new Error('Active staff member not found.')
   const settings = await repositories.settings.getById('app_settings')
   if (!settings) return
   const now = new Date().toISOString()
@@ -3956,10 +4120,11 @@ export async function switchActiveStaff(staffId: string): Promise<void> {
     updatedAt: now,
   })
   await repositories.staff.update(member.id, { lastActiveAt: now })
-  await logActivity('Staff', 'Switched Active Role', `Active user switched to ${member.name} (${member.role})`)
+  await logActivity('Staff', 'Authenticated Session', `Signed in as ${member.name} (${member.role})`)
 }
 
 export async function updateAppSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
+  await assertActorPermission('settings.manage')
   const current = await repositories.settings.getById('app_settings')
   if (!current) throw new Error('Settings record missing.')
   const merged: AppSettings = {
@@ -3990,14 +4155,54 @@ export async function verifyStaffPin(staffId: string, pin: string): Promise<Staf
   const member = await repositories.staff.getById(staffId)
   if (!member) throw new Error('Staff account not found.')
   if (member.status !== 'active') throw new Error('This staff account is inactive.')
-  const expectedPin = (member.pinCode || '1234').trim()
-  if (pin.trim() !== expectedPin) {
+
+  const authStatus = classifyStaffAuthRecord(member)
+  if (authStatus === 'malformed') {
+    throw new Error(
+      'Authentication record is incomplete or corrupted. An administrator must reset this account PIN in Staff Management (or restore from a valid backup).'
+    )
+  }
+
+  const trimmedPin = pin.trim()
+  let verified = false
+  let needsLegacyMigration = false
+
+  if (authStatus === 'hashed') {
+    verified = await verifyPinHash(trimmedPin, member)
+  } else {
+    const legacyPin = member.pinCode!.trim()
+    verified = trimmedPin.length >= 4 && trimmedPin === legacyPin
+    needsLegacyMigration = verified
+  }
+
+  if (!verified) {
     throw new Error('Incorrect PIN / Passcode.')
   }
+
   const now = new Date().toISOString()
-  await repositories.staff.update(member.id, { lastActiveAt: now })
-  await switchActiveStaff(member.id)
-  return { ...member, lastActiveAt: now }
+  let updatedMember: StaffMember = { ...member, lastActiveAt: now }
+
+  if (needsLegacyMigration) {
+    // Compute PBKDF2 hash in memory first; write atomically per staff record once derivation succeeds.
+    const hashed = await hashPin(trimmedPin)
+    await db.transaction('rw', db.staff, async () => {
+      const current = await db.staff.get(member.id)
+      if (!current) return
+      const migrated: StaffMember = {
+        ...current,
+        ...hashed,
+        lastActiveAt: now,
+      }
+      delete migrated.pinCode
+      await db.staff.put(migrated)
+      updatedMember = migrated
+    })
+  } else {
+    await repositories.staff.update(member.id, { lastActiveAt: now })
+  }
+
+  await syncActiveStaffSettings(member.id)
+  return updatedMember
 }
 
 export async function updateStaffPin(
@@ -4005,21 +4210,57 @@ export async function updateStaffPin(
   currentPin: string,
   newPin: string
 ): Promise<void> {
+  const actor = await getActiveStaffRecord()
+  if (!actor) {
+    throw new Error('Permission denied: sign in required to update PIN.')
+  }
+  if (actor.id !== staffId && !evaluateStaffPermission(actor, 'staff.manage')) {
+    throw new Error('Permission denied: you can only change your own PIN unless you have staff.manage permission.')
+  }
+
   const member = await repositories.staff.getById(staffId)
   if (!member) throw new Error('Staff account not found.')
-  const expectedPin = (member.pinCode || '1234').trim()
-  if (currentPin.trim() !== expectedPin) {
+  if (member.status !== 'active') throw new Error('This staff account is inactive.')
+
+  const authStatus = classifyStaffAuthRecord(member)
+  if (authStatus === 'malformed') {
+    throw new Error(
+      'Authentication record is incomplete or corrupted. An administrator must reset this account PIN in Staff Management.'
+    )
+  }
+
+  const trimmedCurrent = currentPin.trim()
+  const currentValid =
+    authStatus === 'hashed'
+      ? await verifyPinHash(trimmedCurrent, member)
+      : trimmedCurrent === member.pinCode!.trim()
+
+  if (!currentValid) {
     throw new Error('Current PIN / Password is incorrect.')
   }
+
   const trimmedNew = newPin.trim()
   if (trimmedNew.length < 4) {
     throw new Error('New PIN / Password must be at least 4 characters.')
   }
-  await repositories.staff.update(member.id, { pinCode: trimmedNew })
+
+  // Derive PBKDF2 hash in memory before opening the atomic per-record transaction.
+  const hashed = await hashPin(trimmedNew)
+  await db.transaction('rw', db.staff, async () => {
+    const current = await db.staff.get(member.id)
+    if (!current) throw new Error('Staff account not found.')
+    const updated: StaffMember = {
+      ...current,
+      ...hashed,
+    }
+    delete updated.pinCode
+    await db.staff.put(updated)
+  })
   await logActivity('Security', 'Updated PIN/Password', `Updated login credentials for ${member.name}.`)
 }
 
 export async function clearDemoDataForProduction(): Promise<void> {
+  await assertActorPermission('settings.manage')
   const now = new Date().toISOString()
   const existingSettings = await db.settings.get('app_settings')
   const existingStaff = await db.staff.toArray()
@@ -4155,7 +4396,13 @@ export async function clearDemoDataForProduction(): Promise<void> {
 }
 
 export async function exportFullDatabaseBackup(): Promise<string> {
+  await assertActorPermission('settings.manage')
   const settings = await db.settings.get('app_settings')
+  // Hash any legacy plaintext PINs in the export snapshot ONLY — never mutate live db.staff during export.
+  const rawStaff = await db.staff.toArray()
+  const sanitizedStaff = await Promise.all(
+    rawStaff.map((member) => sanitizeStaffForStorageOrBackup(member))
+  )
   const snapshot = {
     application: settings?.store.storeName || 'Pharmacy POS Management',
     schema: 'pharmacy-pos-backup',
@@ -4182,7 +4429,7 @@ export async function exportFullDatabaseBackup(): Promise<string> {
       expenseCategories: await db.expenseCategories.toArray(),
       returns: await db.returns.toArray(),
       notifications: await db.notifications.toArray(),
-      staff: await db.staff.toArray(),
+      staff: sanitizedStaff,
       activityLogs: await db.activityLogs.toArray(),
       settings: await db.settings.toArray(),
       requiredItems: await db.requiredItems.toArray(),
@@ -4205,6 +4452,7 @@ export async function exportFullDatabaseBackup(): Promise<string> {
 }
 
 export async function restoreFullDatabaseBackup(jsonContent: string): Promise<void> {
+  await assertActorPermission('settings.manage')
   let parsed: { application?: string; data?: Record<string, unknown[]> }
   try {
     parsed = JSON.parse(jsonContent)
@@ -4216,6 +4464,14 @@ export async function restoreFullDatabaseBackup(jsonContent: string): Promise<vo
   }
 
   const d = parsed.data
+  // Prepare and hash any legacy plaintext PINs BEFORE entering the atomic DB transaction
+  // so any preparation failure leaves existing IndexedDB records 100% untouched.
+  const preparedStaff: StaffMember[] = Array.isArray(d.staff)
+    ? await Promise.all(
+        (d.staff as StaffMember[]).map((member) => sanitizeStaffForStorageOrBackup(member))
+      )
+    : []
+
   await db.transaction(
     'rw',
     [
@@ -4316,7 +4572,7 @@ export async function restoreFullDatabaseBackup(jsonContent: string): Promise<vo
       if (d.expenseCategories?.length) await db.expenseCategories.bulkPut(d.expenseCategories as ExpenseCategory[])
       if (d.returns?.length) await db.returns.bulkPut(d.returns as ReturnRecord[])
       if (d.notifications?.length) await db.notifications.bulkPut(d.notifications as NotificationItem[])
-      if (d.staff?.length) await db.staff.bulkPut(d.staff as StaffMember[])
+      if (preparedStaff.length) await db.staff.bulkPut(preparedStaff)
       if (d.activityLogs?.length) await db.activityLogs.bulkPut(d.activityLogs as ActivityLog[])
       if (d.settings?.length) await db.settings.bulkPut(d.settings as AppSettings[])
       if (d.requiredItems?.length) await db.requiredItems.bulkPut(d.requiredItems as RequiredItem[])

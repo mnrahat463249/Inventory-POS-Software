@@ -1,11 +1,12 @@
-import type { ReactNode } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { ShieldAlert } from 'lucide-react'
 import { LoginScreen } from '@/components/auth/LoginScreen'
 import { Card } from '@/components/common/ui'
 import { AdminLayout } from '@/components/layout/AdminLayout'
 import { useActiveStaff } from '@/hooks/useData'
-import { useAuthStore } from '@/store/useAuthStore'
+import { HARD_MAX_IDLE_LOCK_MS, IDLE_LOCK_TIMEOUT_MS, useAuthStore } from '@/store/useAuthStore'
+import { usePosStore } from '@/store/usePosStore'
 import type { PermissionKey } from '@/types'
 import { PosPage } from '@/pages/POS/PosPage'
 import { DashboardPage } from '@/pages/Dashboard/DashboardPage'
@@ -70,8 +71,66 @@ function DefaultHomeRedirect() {
 
 export function AppRouter() {
   const unlockedStaffId = useAuthStore((s) => s.unlockedStaffId)
+  const lock = useAuthStore((s) => s.lock)
+  const touchActivity = useAuthStore((s) => s.touchActivity)
+  const { activeStaff, isLoading } = useActiveStaff()
+
+  // Fail-closed validation: if unlockedStaffId does not match an active staff record, lock immediately.
+  useEffect(() => {
+    if (unlockedStaffId && !isLoading && !activeStaff) {
+      lock()
+    }
+  }, [unlockedStaffId, isLoading, activeStaff, lock])
+
+  // Safe inactivity auto-lock: never interrupts an active POS cart or open dialog/unsaved transaction.
+  useEffect(() => {
+    if (!unlockedStaffId || !activeStaff) return
+
+    const onActivity = () => touchActivity()
+    const events: (keyof WindowEventMap)[] = ['pointerdown', 'keydown', 'wheel', 'touchstart']
+    for (const ev of events) {
+      window.addEventListener(ev, onActivity, { passive: true })
+    }
+
+    const intervalId = window.setInterval(() => {
+      const { lastActivityAt } = useAuthStore.getState()
+      const idleElapsed = Date.now() - lastActivityAt
+      if (idleElapsed < IDLE_LOCK_TIMEOUT_MS) return
+      // Hard maximum idle ceiling prevents indefinite unlocked sessions even if a cart/modal is left open.
+      if (idleElapsed >= HARD_MAX_IDLE_LOCK_MS) {
+        lock()
+        return
+      }
+      // Between 30m and 2h, ONLY defer auto-lock for an active POS checkout or non-empty POS cart
+      // (arbitrary non-checkout dialogs do not suppress locking).
+      const hasActiveCart = usePosStore.getState().cart.length > 0
+      const hasActiveCheckout = Boolean(document.querySelector('[data-pos-checkout-active="true"]'))
+      if (hasActiveCart || hasActiveCheckout) return
+      lock()
+    }, 30_000)
+
+    return () => {
+      for (const ev of events) {
+        window.removeEventListener(ev, onActivity)
+      }
+      window.clearInterval(intervalId)
+    }
+  }, [unlockedStaffId, activeStaff, lock, touchActivity])
 
   if (!unlockedStaffId) {
+    return <LoginScreen />
+  }
+
+  if (isLoading) {
+    return (
+      <div className="h-screen w-full flex flex-col items-center justify-center bg-[#F8FAFC] gap-2">
+        <div className="h-7 w-7 rounded-full border-2 border-[#328CC6] border-t-transparent animate-spin" />
+        <div className="text-xs font-medium text-[#7B8494]">Verifying staff session...</div>
+      </div>
+    )
+  }
+
+  if (!activeStaff) {
     return <LoginScreen />
   }
 

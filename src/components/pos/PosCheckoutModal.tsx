@@ -279,7 +279,7 @@ export function PosCheckoutModal({
           </div>
         </div>
       ) : (
-        <div className="space-y-4">
+        <div className="space-y-4" data-pos-checkout-active="true">
           <div className="rounded-lg border border-[#E5EAF0] bg-[#F8FAFC] p-3 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
             <div>
               <span className="text-[#7B8494] block text-[11px]">Subtotal</span>

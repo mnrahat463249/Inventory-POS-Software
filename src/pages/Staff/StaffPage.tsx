@@ -41,9 +41,9 @@ import {
   disburseEmployeePayroll,
   generateEmployeePayroll,
   recordStaffAttendance,
-  switchActiveStaff,
   updateStaffMember,
 } from '@/services/pharmacyService'
+import { useAuthStore } from '@/store/useAuthStore'
 import { buildEmployeePerformanceReport, toLocalDateKey } from '@/utils/calculations'
 import { formatCurrency } from '@/utils/currency'
 import { formatDateTime } from '@/utils/date'
@@ -119,6 +119,7 @@ export function StaffPage() {
   const [commissionRatePct, setCommissionRatePct] = useState('1')
   const [weeklyOffDays, setWeeklyOffDays] = useState<string[]>(['Friday'])
   const [defaultShift, setDefaultShift] = useState('Full Day (9 AM - 9 PM)')
+  const [staffPinInput, setStaffPinInput] = useState('')
   const [deleting, setDeleting] = useState<StaffMember | null>(null)
 
   const employeeReport = useMemo(
@@ -203,16 +204,32 @@ export function StaffPage() {
     }
     try {
       if (editing) {
-        await updateStaffMember(editing.id, { ...values, ...hrFields, permissions: selectedPermissions })
-        toast.success(`Updated staff member "${values.name}"`)
+        const pinPatch = staffPinInput.trim() ? { pinCode: staffPinInput.trim() } : {}
+        await updateStaffMember(editing.id, {
+          ...values,
+          ...hrFields,
+          ...pinPatch,
+          permissions: selectedPermissions,
+        })
+        toast.success(
+          staffPinInput.trim()
+            ? `Updated staff member "${values.name}" and reset login PIN`
+            : `Updated staff member "${values.name}"`
+        )
       } else {
+        if (staffPinInput.trim().length < 4) {
+          toast.error('Please set an initial login PIN (at least 4 characters) for the new staff member.')
+          return
+        }
         await createStaffMember({
           ...values,
           ...hrFields,
+          pinCode: staffPinInput.trim(),
           permissions: selectedPermissions,
         })
         toast.success(`Added staff member "${values.name}"`)
       }
+      setStaffPinInput('')
       setFormOpen(false)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Save failed')
@@ -309,12 +326,12 @@ export function StaffPage() {
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={async () => {
-                        await switchActiveStaff(m.id)
-                        toast.success(`Switched to ${m.name} (${m.role})`)
+                      onClick={() => {
+                        useAuthStore.getState().lock()
+                        toast.info(`Locked session. Enter PIN to sign in as ${m.name}.`)
                       }}
                     >
-                      Simulate Role
+                      Switch via PIN
                     </Button>
                   )}
                   <Button size="icon" variant="ghost" onClick={() => openEdit(m)}>
@@ -820,6 +837,20 @@ export function StaffPage() {
                 <option value="inactive">Inactive</option>
               </Select>
             </div>
+          </div>
+
+          <div>
+            <Label htmlFor="staff-pin-input">
+              {editing ? 'Reset Login PIN (Optional — leave blank to keep current)' : 'Initial Login PIN * (min 4 chars)'}
+            </Label>
+            <Input
+              id="staff-pin-input"
+              type="password"
+              autoComplete="new-password"
+              placeholder={editing ? 'Enter new PIN to reset / recover account' : 'Enter initial PIN (min 4 chars)'}
+              value={staffPinInput}
+              onChange={(e) => setStaffPinInput(e.target.value)}
+            />
           </div>
 
           <div className="grid grid-cols-3 gap-3 border-t border-[#E5EAF0] pt-3">

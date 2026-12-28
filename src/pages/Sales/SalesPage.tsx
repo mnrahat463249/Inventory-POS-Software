@@ -14,7 +14,7 @@ import {
   StatCard,
 } from '@/components/common/ui'
 import { DataTable } from '@/components/common/DataTable'
-import { useSaleItems, useSales, useSettings } from '@/hooks/useData'
+import { useActiveStaff, useSaleItems, useSales, useSettings } from '@/hooks/useData'
 import { processSaleReturn, updateSaleDelivery } from '@/services/pharmacyService'
 import { getSaleDeliverySummary, getSaleItemDeliveryProgress, toLocalDateKey } from '@/utils/calculations'
 import { formatCurrency } from '@/utils/currency'
@@ -27,6 +27,8 @@ export function SalesPage() {
   const sales = useSales()
   const allSaleItems = useSaleItems()
   const settings = useSettings()
+  const { hasPermission } = useActiveStaff()
+  const canReturnSales = hasPermission('sales.return')
 
   const [viewMode, setViewMode] = useState<'all' | 'delivery'>('all')
   const [statusFilter, setStatusFilter] = useState('all')
@@ -306,7 +308,7 @@ export function SalesPage() {
               >
                 <ReceiptText className="h-3.5 w-3.5" />
               </Button>
-              {sale.status !== 'returned' && (
+              {canReturnSales && sale.status !== 'returned' && (
                 <Button
                   size="icon"
                   variant="ghost"
