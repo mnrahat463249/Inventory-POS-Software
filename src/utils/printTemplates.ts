@@ -118,8 +118,8 @@ export function printA4Invoice(sale: Sale, items: SaleItem[], settings?: AppSett
       </div>
 
       <div style="margin-top:34px;border-top:1px dashed #CBD5E1;padding-top:12px;font-size:11px;color:#7B8494;text-align:center;">
-        <div>${esc(settings?.pos.receiptFooter || 'Thank you for visiting Demo Pharmacy.')}</div>
-        <div style="margin-top:4px;">Software: Demo Pharmacy Management | Currency: BDT (৳)</div>
+        <div>${esc(settings?.pos.receiptFooter || 'Thank you for your visit.')}</div>
+        <div style="margin-top:4px;">${esc(storeName)} | Currency: BDT (৳)</div>
       </div>
     </div>
   `

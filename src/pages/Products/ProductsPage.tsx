@@ -171,7 +171,7 @@ export function ProductsPage() {
           Name: p.name,
           Generic: p.genericName,
           Brand: p.brand,
-          Classification: getEffectiveProductType(p) === 'non_pharmacy' ? 'None-Pharmacy' : 'Pharmacy',
+          Classification: getEffectiveProductType(p) === 'non_pharmacy' ? 'Non-Pharmacy' : 'Pharmacy',
           SKU: p.sku,
           Barcode: p.barcode,
           Category: p.categoryName,
@@ -299,7 +299,7 @@ export function ProductsPage() {
                         : 'bg-[#EBF5FB] text-[#328CC6]'
                     }`}
                   >
-                    {pType === 'non_pharmacy' ? 'None-Pharmacy' : 'Pharmacy'}
+                    {pType === 'non_pharmacy' ? 'Non-Pharmacy' : 'Pharmacy'}
                   </span>
                 </div>
               </div>
@@ -502,7 +502,7 @@ export function ProductsPage() {
     <div className="space-y-4">
       <PageHeader
         title="Product Management"
-        subtitle="Manage Pharmacy & None-Pharmacy catalog, MRP, SKU/barcode uniqueness, batch-authoritative stock, velocity analytics, and soft-deleted items."
+        subtitle="Manage Pharmacy & Non-Pharmacy catalog, MRP, SKU/barcode uniqueness, batch-authoritative stock, velocity analytics, and soft-deleted items."
         breadcrumbs={[{ label: 'Catalog' }, { label: 'Products' }]}
         actions={
           <>
@@ -539,7 +539,7 @@ export function ProductsPage() {
         <StatCard
           label="Active Catalog"
           value={intelligence.pharmacyCount + intelligence.nonPharmacyCount}
-          subtext={`Pharmacy: ${intelligence.pharmacyCount} · None-Pharmacy: ${intelligence.nonPharmacyCount}`}
+          subtext={`Pharmacy: ${intelligence.pharmacyCount} · Non-Pharmacy: ${intelligence.nonPharmacyCount}`}
           icon={<Boxes className="h-4 w-4" />}
           tone="primary"
         />
@@ -680,7 +680,7 @@ export function ProductsPage() {
             >
               <option value="all">All Types</option>
               <option value="pharmacy">Pharmacy ({intelligence.pharmacyCount})</option>
-              <option value="non_pharmacy">None-Pharmacy ({intelligence.nonPharmacyCount})</option>
+              <option value="non_pharmacy">Non-Pharmacy ({intelligence.nonPharmacyCount})</option>
             </Select>
             <Select
               aria-label="Filter by category"
@@ -743,7 +743,7 @@ export function ProductsPage() {
                     }
                   >
                     {getEffectiveProductType(viewingProduct) === 'non_pharmacy'
-                      ? 'None-Pharmacy'
+                      ? 'Non-Pharmacy'
                       : 'Pharmacy'}
                   </Badge>
                   {isProductDeleted(viewingProduct) && <Badge variant="danger">Deleted</Badge>}

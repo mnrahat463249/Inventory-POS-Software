@@ -41,7 +41,7 @@ export default function App() {
       <div className="h-screen w-full flex flex-col items-center justify-center bg-[#F8FAFC] gap-2">
         <div className="h-8 w-8 rounded-full border-2 border-[#328CC6] border-t-transparent animate-spin" />
         <div className="text-xs font-medium text-[#7B8494]">
-          Loading Demo Pharmacy Management...
+          Loading Pharmacy POS...
         </div>
       </div>
     )

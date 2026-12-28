@@ -167,7 +167,7 @@ export function AttachPrescriptionModal({
       open={open}
       onOpenChange={onOpenChange}
       title={editingPrescription ? 'Edit Prescription Record' : 'Upload / Attach Prescription'}
-      description="Optional for general OTC sales. Supports JPG, JPEG, PNG, WebP, and PDF uploads stored in IndexedDB."
+      description="Optional for general OTC sales. Supports JPG, JPEG, PNG, WebP, and PDF uploads stored locally."
       maxWidthClass="max-w-2xl"
       footer={
         <>

@@ -15,10 +15,13 @@ import {
 import { BrandLogo } from '@/components/common/BrandLogo'
 import { useActiveStaff, useCustomers, useSettings } from '@/hooks/useData'
 import {
+  clearDemoDataForProduction,
   exportFullDatabaseBackup,
   restoreFullDatabaseBackup,
   updateAppSettings,
+  updateStaffPin,
 } from '@/services/pharmacyService'
+import { toLocalDateKey } from '@/utils/calculations'
 import { downloadFile } from '@/utils/export'
 import { processImageFileToDataUrl } from '@/utils/image'
 import type { AppSettings, PaymentMethod } from '@/types'
@@ -34,6 +37,8 @@ export function SettingsPage() {
   const [form, setForm] = useState<AppSettings | null>(null)
   const [saving, setSaving] = useState(false)
   const [pendingRestoreJson, setPendingRestoreJson] = useState<string | null>(null)
+  const [confirmCleanOpen, setConfirmCleanOpen] = useState(false)
+  const [cleaning, setCleaning] = useState(false)
   const [passwordForm, setPasswordForm] = useState({ current: '', next: '', confirm: '' })
 
   useEffect(() => {
@@ -50,7 +55,7 @@ export function SettingsPage() {
     setSaving(true)
     try {
       await updateAppSettings(form)
-      toast.success('Settings saved to IndexedDB')
+      toast.success('Settings saved successfully')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Save failed')
     } finally {
@@ -76,12 +81,16 @@ export function SettingsPage() {
 
   const handleBackupDownload = async () => {
     const json = await exportFullDatabaseBackup()
+    const slug = (form.store.storeName || 'pharmacy-pos')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
     downloadFile(
       json,
-      `demo-pharmacy-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      `${slug}-backup-${toLocalDateKey(new Date().toISOString())}.json`,
       'application/json'
     )
-    toast.success('Full database backup exported')
+    toast.success('Full database backup exported (all 36 tables)')
   }
 
   const handleRestoreSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -96,7 +105,7 @@ export function SettingsPage() {
     <div className="space-y-4">
       <PageHeader
         title="System Settings"
-        subtitle="Configure Demo Pharmacy branding, BDT POS rules, FEFO inventory policies, and local data backup/restore."
+        subtitle="Configure store branding, BDT POS rules, FEFO inventory policies, security PIN, and local data backup/restore."
         breadcrumbs={[{ label: 'Finance & System' }, { label: 'Settings' }]}
         actions={
           <Button onClick={handleSave} disabled={saving}>
@@ -464,51 +473,65 @@ export function SettingsPage() {
             </div>
           </div>
 
-          <div className="border-t border-[#E5EAF0] pt-4 space-y-3">
+          <form
+            className="border-t border-[#E5EAF0] pt-4 space-y-3"
+            onSubmit={async (e) => {
+              e.preventDefault()
+              if (!activeStaff) return
+              if (!passwordForm.current.trim()) {
+                toast.error('Please enter your current PIN / password')
+                return
+              }
+              if (!passwordForm.next || passwordForm.next.trim().length < 4) {
+                toast.error('New PIN / password must be at least 4 characters')
+                return
+              }
+              if (passwordForm.next !== passwordForm.confirm) {
+                toast.error('New PIN / password confirmation does not match')
+                return
+              }
+              try {
+                await updateStaffPin(activeStaff.id, passwordForm.current, passwordForm.next)
+                setPasswordForm({ current: '', next: '', confirm: '' })
+                toast.success('Login PIN / password updated successfully')
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : 'Failed to update PIN')
+              }
+            }}
+          >
             <div className="text-xs font-bold text-[#202B3C]">
-              Change Password (Prepared for Future Express JWT Auth)
+              Change Login PIN / Password ({activeStaff?.name})
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <Input
                 type="password"
-                placeholder="Current password"
+                name="currentPin"
+                autoComplete="current-password"
+                placeholder="Current PIN / password"
                 value={passwordForm.current}
                 onChange={(e) => setPasswordForm({ ...passwordForm, current: e.target.value })}
               />
               <Input
                 type="password"
-                placeholder="New password"
+                name="newPin"
+                autoComplete="new-password"
+                placeholder="New PIN (min 4 chars)"
                 value={passwordForm.next}
                 onChange={(e) => setPasswordForm({ ...passwordForm, next: e.target.value })}
               />
               <Input
                 type="password"
-                placeholder="Confirm new password"
+                name="confirmPin"
+                autoComplete="new-password"
+                placeholder="Confirm new PIN"
                 value={passwordForm.confirm}
                 onChange={(e) => setPasswordForm({ ...passwordForm, confirm: e.target.value })}
               />
             </div>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                if (!passwordForm.next || passwordForm.next.length < 6) {
-                  toast.error('New password must be at least 6 characters')
-                  return
-                }
-                if (passwordForm.next !== passwordForm.confirm) {
-                  toast.error('Passwords do not match')
-                  return
-                }
-                setPasswordForm({ current: '', next: '', confirm: '' })
-                toast.info(
-                  'Password validation passed locally. Server password persistence will activate with Express JWT backend.'
-                )
-              }}
-            >
-              Validate Password Update
+            <Button type="submit" size="sm" variant="secondary">
+              Update Login PIN / Password
             </Button>
-          </div>
+          </form>
 
           <div className="border-t border-[#E5EAF0] pt-4">
             <div className="text-xs font-bold text-[#202B3C] mb-2">
@@ -526,42 +549,69 @@ export function SettingsPage() {
       )}
 
       {tab === 'backup' && (
-        <Card className="p-5 space-y-4 max-w-2xl">
-          <div>
-            <h3 className="text-sm font-bold text-[#202B3C]">
-              IndexedDB Backup &amp; Restore
-            </h3>
-            <p className="text-xs text-[#7B8494] mt-1">
-              Export all Demo Pharmacy tables (products, images, batches, sales, purchases,
-              customers, suppliers, expenses, staff, settings) to a JSON file, or restore a previous
-              snapshot.
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-3">
-            <Button onClick={handleBackupDownload}>
-              <Download className="h-3.5 w-3.5" />
-              Export Full JSON Backup
-            </Button>
-            <input
-              ref={restoreInputRef}
-              type="file"
-              accept=".json,application/json"
-              onChange={handleRestoreSelect}
-              className="hidden"
-            />
-            <Button variant="secondary" onClick={() => restoreInputRef.current?.click()}>
-              <Upload className="h-3.5 w-3.5" />
-              Restore from Backup File
-            </Button>
-          </div>
-        </Card>
+        <div className="space-y-4 max-w-2xl">
+          <Card className="p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-bold text-[#202B3C]">
+                Database Backup &amp; Restore
+              </h3>
+              <p className="text-xs text-[#7B8494] mt-1">
+                Export all pharmacy records (products, images, batches, sales, purchases,
+                customers, patients, prescriptions, suppliers, expenses, accounting journals,
+                cash drawers, payroll, orders, staff, and settings) to a JSON file, or restore a
+                previous snapshot.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-3">
+              <Button onClick={handleBackupDownload}>
+                <Download className="h-3.5 w-3.5" />
+                Export Full JSON Backup
+              </Button>
+              <input
+                ref={restoreInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleRestoreSelect}
+                className="hidden"
+              />
+              <Button variant="secondary" onClick={() => restoreInputRef.current?.click()}>
+                <Upload className="h-3.5 w-3.5" />
+                Restore from Backup File
+              </Button>
+            </div>
+          </Card>
+
+          <Card className="p-5 space-y-3 border-[#F3C6C6] bg-[#FFFDFD]">
+            <div>
+              <h3 className="text-sm font-bold text-[#D94B4B]">
+                Start Clean (Remove Demo / Sample Data)
+              </h3>
+              <p className="text-xs text-[#7B8494] mt-1">
+                Permanently removes all sample medicines, batches, sales, purchases, patients,
+                customers, suppliers, expenses, and accounting entries so you can start fresh for a
+                real pharmacy. Your store settings, staff accounts, categories, and Chart of
+                Accounts are preserved, and demo data will not re-seed on reload.
+              </p>
+            </div>
+            <div>
+              <Button
+                variant="dangerOutline"
+                onClick={() => setConfirmCleanOpen(true)}
+                disabled={cleaning}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {cleaning ? 'Clearing...' : 'Clear Demo Data & Start Clean'}
+              </Button>
+            </div>
+          </Card>
+        </div>
       )}
 
       <ConfirmDialog
         open={Boolean(pendingRestoreJson)}
         onOpenChange={(o) => !o && setPendingRestoreJson(null)}
         title="Restore Database Backup?"
-        message="Restoring a backup will overwrite all current IndexedDB records with the selected snapshot. Continue?"
+        message="Restoring a backup will overwrite all current local records with the selected snapshot. Continue?"
         confirmLabel="Restore Backup"
         onConfirm={async () => {
           if (!pendingRestoreJson) return
@@ -572,6 +622,27 @@ export function SettingsPage() {
             setForm(null)
           } catch (err) {
             toast.error(err instanceof Error ? err.message : 'Restore failed')
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmCleanOpen}
+        onOpenChange={setConfirmCleanOpen}
+        title="Clear All Demo / Transactional Data?"
+        message="This will permanently delete all products, batches, sales, purchases, customers (except Walk-in), patients, doctors, prescriptions, suppliers, expenses, and journal entries. Export a JSON backup first if you need to keep anything. Continue?"
+        confirmLabel="Yes, Start Clean"
+        onConfirm={async () => {
+          setCleaning(true)
+          try {
+            await clearDemoDataForProduction()
+            toast.success('Demo data cleared. Your pharmacy workspace is ready for live use.')
+            setConfirmCleanOpen(false)
+            setForm(null)
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : 'Failed to clear demo data')
+          } finally {
+            setCleaning(false)
           }
         }}
       />

@@ -16,7 +16,7 @@ import {
 import { DataTable } from '@/components/common/DataTable'
 import { useSaleItems, useSales, useSettings } from '@/hooks/useData'
 import { processSaleReturn, updateSaleDelivery } from '@/services/pharmacyService'
-import { getSaleDeliverySummary, getSaleItemDeliveryProgress } from '@/utils/calculations'
+import { getSaleDeliverySummary, getSaleItemDeliveryProgress, toLocalDateKey } from '@/utils/calculations'
 import { formatCurrency } from '@/utils/currency'
 import { formatDateTime } from '@/utils/date'
 import { exportToCsv } from '@/utils/export'
@@ -43,7 +43,7 @@ export function SalesPage() {
   const [deliveringSaleId, setDeliveringSaleId] = useState<string | null>(null)
   const [dlvStatus, setDlvStatus] = useState<DeliveryStatus>('processing')
   const [dlvAddress, setDlvAddress] = useState('')
-  const [dlvDate, setDlvDate] = useState(new Date().toISOString().slice(0, 10))
+  const [dlvDate, setDlvDate] = useState(toLocalDateKey(new Date().toISOString()))
   const [dlvAssignedTo, setDlvAssignedTo] = useState('')
   const [dlvNotes, setDlvNotes] = useState('')
   const [dlvQtyMap, setDlvQtyMap] = useState<Record<string, number>>({})
@@ -114,7 +114,7 @@ export function SalesPage() {
     setDeliveringSaleId(sale.id)
     setDlvStatus(summary.status === 'pending' ? 'processing' : summary.status)
     setDlvAddress(sale.deliveryAddress || '')
-    setDlvDate(sale.deliveryDate || new Date().toISOString().slice(0, 10))
+    setDlvDate(sale.deliveryDate || toLocalDateKey(new Date().toISOString()))
     setDlvAssignedTo(sale.deliveryAssignedTo || '')
     setDlvNotes(sale.deliveryNotes || '')
     setDlvQtyMap({})

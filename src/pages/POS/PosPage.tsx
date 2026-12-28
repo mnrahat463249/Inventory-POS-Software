@@ -70,14 +70,13 @@ import {
   usePatients,
   useProducts,
   useSettings,
-  useStaff,
 } from '@/hooks/useData'
 import {
   markAllNotificationsRead,
   recordLasaSafetyConfirmation,
   saveDraftSale,
-  switchActiveStaff,
 } from '@/services/pharmacyService'
+import { useAuthStore } from '@/store/useAuthStore'
 import { usePosStore } from '@/store/usePosStore'
 import {
   calculateItemDiscountAmount,
@@ -130,8 +129,8 @@ export function PosPage() {
   const settings = useSettings()
   const counterMasters = useMasterRecords('counter')
   const activeCounters = useMemo(() => resolveActiveCounters(counterMasters), [counterMasters])
-  const staff = useStaff()
-  const { activeStaff } = useActiveStaff()
+  const { activeStaff, hasPermission } = useActiveStaff()
+  const lockSession = useAuthStore((s) => s.lock)
 
   const {
     cart,
@@ -1421,7 +1420,12 @@ export function PosPage() {
 
         {/* PRODUCT GRID (INDEPENDENT ELASTIC SCROLL, 6 COLS ON DESKTOP, 3-4 ON TABLET, 2 ON MOBILE) */}
         <ElasticScrollContainer as="main" className="flex-1 px-3 lg:px-4 py-3 pb-20 md:pb-3 bg-[#F8FAFC]">
-          {filteredProducts.length === 0 ? (
+          {settings === undefined ? (
+            <div className="flex flex-col items-center justify-center text-center py-16">
+              <div className="h-7 w-7 rounded-full border-2 border-[#328CC6] border-t-transparent animate-spin mb-3" />
+              <div className="text-xs font-medium text-[#7B8494]">Loading medicine catalog...</div>
+            </div>
+          ) : filteredProducts.length === 0 ? (
             <div className="flex flex-col items-center justify-center text-center py-16">
               <Search className="h-10 w-10 text-[#CBD5E1] mb-3" />
               <div className="text-sm font-semibold text-[#202B3C]">No matching products found</div>
@@ -1749,6 +1753,9 @@ export function PosPage() {
         vatRate={vatRate}
         vatAmount={vatAmount}
         grandTotal={grandTotal}
+        rxItemNames={cartLines
+          .filter((l) => l.product.prescriptionRequired)
+          .map((l) => l.product.name)}
         settings={settings}
         onSuccess={() => {
           clearCart()
@@ -1913,7 +1920,7 @@ export function PosPage() {
         open={liveModalOpen}
         onOpenChange={setLiveModalOpen}
         title="LIVE Terminal Status & Inventory Alerts"
-        description="Real-time IndexedDB persistence active. All stock and expiry checks enforced."
+        description="Real-time local database active. All stock and expiry checks enforced."
         maxWidthClass="max-w-lg"
         footer={
           <>
@@ -1971,66 +1978,58 @@ export function PosPage() {
       <Modal
         open={sessionModalOpen}
         onOpenChange={setSessionModalOpen}
-        title="User Profile, Session & Admin Workspace"
-        description={`Signed in as ${activeStaff?.name || 'Admin'} (${activeStaff?.role || 'Super Admin'})`}
+        title="User Profile & Active Session"
+        description={`Signed in as ${activeStaff?.name || 'Staff'} (${activeStaff?.role || 'User'})`}
         maxWidthClass="max-w-md"
       >
         <div className="space-y-4">
           <div className="grid grid-cols-2 gap-2">
-            <Button
-              variant="primary"
-              onClick={() => {
-                setSessionModalOpen(false)
-                navigate('/dashboard')
-              }}
-            >
-              <LayoutDashboard className="h-3.5 w-3.5" />
-              Admin Dashboard
-            </Button>
-            <Button
-              variant="secondary"
-              onClick={() => {
-                setSessionModalOpen(false)
-                navigate('/products')
-              }}
-            >
-              <UserPlus className="h-3.5 w-3.5" />
-              Manage Products
-            </Button>
+            {hasPermission('reports.view') && (
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setSessionModalOpen(false)
+                  navigate('/dashboard')
+                }}
+              >
+                <LayoutDashboard className="h-3.5 w-3.5" />
+                Admin Dashboard
+              </Button>
+            )}
+            {hasPermission('products.view') && (
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setSessionModalOpen(false)
+                  navigate('/products')
+                }}
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                Manage Products
+              </Button>
+            )}
           </div>
 
-          <div className="border-t border-[#E5EAF0] pt-3">
-            <div className="text-xs font-semibold text-[#202B3C] mb-2">
-              Quick Switch Active Staff Role (Local Simulation)
+          <div className="border-t border-[#E5EAF0] pt-3 space-y-2.5">
+            <div className="rounded-lg border border-[#E5EAF0] bg-[#F8FAFC] p-3 text-xs space-y-1">
+              <div className="font-semibold text-[#202B3C]">{activeStaff?.name}</div>
+              <div className="text-[11px] text-[#7B8494]">{activeStaff?.email}</div>
+              <div className="pt-1">
+                <Badge variant="primary">{activeStaff?.role}</Badge>
+              </div>
             </div>
-            <div className="space-y-1.5">
-              {staff
-                .filter((s) => s.status === 'active')
-                .map((member) => (
-                  <button
-                    key={member.id}
-                    type="button"
-                    onClick={async () => {
-                      await switchActiveStaff(member.id)
-                      toast.success(`Switched active session to ${member.name} (${member.role})`)
-                      setSessionModalOpen(false)
-                    }}
-                    className={`w-full text-left rounded-md border px-3 py-2 text-xs flex items-center justify-between cursor-pointer ${
-                      member.id === activeStaff?.id
-                        ? 'border-[#328CC6] bg-[#EBF5FB] text-[#328CC6] font-semibold'
-                        : 'border-[#E5EAF0] hover:bg-[#F8FAFC]'
-                    }`}
-                  >
-                    <div>
-                      <div>{member.name}</div>
-                      <div className="text-[10px] text-[#7B8494]">{member.email}</div>
-                    </div>
-                    <span className="rounded bg-white border border-[#E5EAF0] px-2 py-0.5 text-[10px] font-semibold text-[#202B3C]">
-                      {member.role}
-                    </span>
-                  </button>
-                ))}
-            </div>
+
+            <Button
+              variant="dangerOutline"
+              className="w-full"
+              onClick={() => {
+                setSessionModalOpen(false)
+                lockSession()
+              }}
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Lock POS / Switch User (PIN Required)
+            </Button>
           </div>
         </div>
       </Modal>

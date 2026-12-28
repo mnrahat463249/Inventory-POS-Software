@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   Bell,
+  LogOut,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
@@ -12,20 +13,27 @@ import { BrandLogo } from '@/components/common/BrandLogo'
 import { ElasticScrollContainer } from '@/components/common/ElasticScrollContainer'
 import { Button } from '@/components/common/ui'
 import { SIDEBAR_GROUPS, SIDEBAR_NAV_ITEMS } from '@/components/layout/navigation'
-import { useActiveStaff, useNotifications } from '@/hooks/useData'
+import { useActiveStaff, useNotifications, useSettings } from '@/hooks/useData'
+import { useAuthStore } from '@/store/useAuthStore'
 import { useSidebarStore } from '@/store/useSidebarStore'
 import { cn } from '@/utils/cn'
 
 export function AdminLayout() {
   const location = useLocation()
   const navigate = useNavigate()
-  const { activeStaff } = useActiveStaff()
+  const { activeStaff, hasPermission } = useActiveStaff()
+  const settings = useSettings()
   const notifications = useNotifications()
   const { collapsed, toggleCollapsed } = useSidebarStore()
+  const lockSession = useAuthStore((s) => s.lock)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
   const unread = notifications.filter((n) => !n.read).length
   const isPosRoute = location.pathname === '/pos'
+  const storeName = settings?.store.storeName || 'Pharmacy POS'
+  const visibleNavItems = SIDEBAR_NAV_ITEMS.filter(
+    (item) => !item.requiredPermission || hasPermission(item.requiredPermission)
+  )
 
   return (
     <div className="h-[100dvh] w-full max-w-full overflow-hidden flex bg-[#F8FAFC] text-[#202B3C]">
@@ -46,17 +54,6 @@ export function AdminLayout() {
           <Link to="/pos" title="Open POS Terminal">
             <BrandLogo size={collapsed ? 'sm' : 'md'} showName={!collapsed} />
           </Link>
-          {!collapsed && (
-            <button
-              type="button"
-              onClick={toggleCollapsed}
-              title="Collapse Sidebar"
-              aria-label="Collapse Sidebar"
-              className="h-7 w-7 rounded-md text-[#7B8494] hover:bg-[#F1F5F9] hover:text-[#202B3C] flex items-center justify-center cursor-pointer"
-            >
-              <PanelLeftClose className="h-4 w-4" />
-            </button>
-          )}
         </div>
 
         <ElasticScrollContainer
@@ -65,7 +62,8 @@ export function AdminLayout() {
           contentClassName={collapsed ? 'space-y-1' : 'space-y-3'}
         >
           {SIDEBAR_GROUPS.map((group) => {
-            const items = SIDEBAR_NAV_ITEMS.filter((i) => i.group === group)
+            const items = visibleNavItems.filter((i) => i.group === group)
+            if (!items.length) return null
             return (
               <div key={group}>
                 {!collapsed && (
@@ -125,21 +123,32 @@ export function AdminLayout() {
           {collapsed ? (
             <button
               type="button"
-              onClick={toggleCollapsed}
-              title="Expand Sidebar"
-              aria-label="Expand Sidebar"
-              className="w-full h-8 rounded-md border border-[#E5EAF0] bg-white hover:bg-[#F1F5F9] text-[#202B3C] flex items-center justify-center cursor-pointer"
+              onClick={lockSession}
+              title="Lock / Sign Out"
+              aria-label="Lock / Sign Out"
+              className="w-full h-8 rounded-md border border-[#E5EAF0] bg-white hover:bg-[#FEF2F2] hover:text-[#D94B4B] hover:border-[#F3C6C6] text-[#5A6577] flex items-center justify-center cursor-pointer"
             >
-              <PanelLeftOpen className="h-4 w-4" />
+              <LogOut className="h-4 w-4" />
             </button>
           ) : (
-            <div className="px-1">
-              <div className="text-xs font-semibold text-[#202B3C] truncate">
-                {activeStaff?.name || 'Dr. Mahmudul Hasan'}
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[#202B3C] truncate">
+                  {activeStaff?.name || 'Administrator'}
+                </div>
+                <div className="text-[11px] text-[#7B8494] truncate">
+                  {activeStaff?.role || 'Admin'} • BDT (৳)
+                </div>
               </div>
-              <div className="text-[11px] text-[#7B8494]">
-                {activeStaff?.role || 'Super Admin'} • BDT (৳)
-              </div>
+              <button
+                type="button"
+                onClick={lockSession}
+                title="Lock / Sign Out"
+                aria-label="Lock / Sign Out"
+                className="h-7 w-7 shrink-0 rounded-md border border-[#E5EAF0] bg-white hover:bg-[#FEF2F2] hover:text-[#D94B4B] hover:border-[#F3C6C6] text-[#5A6577] flex items-center justify-center cursor-pointer"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
         </div>
@@ -166,7 +175,8 @@ export function AdminLayout() {
             </div>
             <ElasticScrollContainer as="nav" className="flex-1 min-h-0 p-2.5" contentClassName="space-y-3">
               {SIDEBAR_GROUPS.map((group) => {
-                const items = SIDEBAR_NAV_ITEMS.filter((i) => i.group === group)
+                const items = visibleNavItems.filter((i) => i.group === group)
+                if (!items.length) return null
                 return (
                   <div key={group}>
                     <div className="px-2.5 pb-1 text-[10px] font-bold uppercase tracking-wider text-[#94A3B8]">
@@ -244,8 +254,8 @@ export function AdminLayout() {
           {!isPosRoute && (
             <>
               <div className="flex-1 min-w-0 text-xs text-[#7B8494] truncate">
-                <span className="font-semibold text-[#202B3C]">Demo Pharmacy Management</span>
-                <span className="hidden sm:inline"> • Pharmacy POS &amp; Inventory Admin (BDT ৳)</span>
+                <span className="font-semibold text-[#202B3C]">{storeName}</span>
+                <span className="hidden sm:inline"> • Pharmacy POS &amp; Inventory (BDT ৳)</span>
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
@@ -263,11 +273,22 @@ export function AdminLayout() {
                     </span>
                   )}
                 </button>
-                <Button size="sm" onClick={() => navigate('/pos')}>
-                  <ShoppingCart className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Open POS Terminal</span>
-                  <span className="sm:hidden">POS</span>
-                </Button>
+                {hasPermission('pos.access') && (
+                  <Button size="sm" onClick={() => navigate('/pos')}>
+                    <ShoppingCart className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Open POS Terminal</span>
+                    <span className="sm:hidden">POS</span>
+                  </Button>
+                )}
+                <button
+                  type="button"
+                  onClick={lockSession}
+                  className="h-8 w-8 rounded-md border border-[#E5EAF0] bg-white hover:bg-[#FEF2F2] hover:text-[#D94B4B] hover:border-[#F3C6C6] flex items-center justify-center text-[#5A6577] cursor-pointer"
+                  title="Lock / Sign Out"
+                  aria-label="Lock / Sign Out"
+                >
+                  <LogOut className="h-4 w-4" />
+                </button>
               </div>
             </>
           )}

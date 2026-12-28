@@ -24,6 +24,7 @@ import {
   deleteExpense,
   updateExpense,
 } from '@/services/pharmacyService'
+import { toLocalDateKey } from '@/utils/calculations'
 import { formatCurrency } from '@/utils/currency'
 import { formatDate } from '@/utils/date'
 import { exportToCsv } from '@/utils/export'
@@ -43,7 +44,7 @@ export function ExpensesPage() {
   const [customFrom, setCustomFrom] = useState('')
   const [customTo, setCustomTo] = useState('')
 
-  const today = new Date().toISOString().slice(0, 10)
+  const today = toLocalDateKey(new Date().toISOString())
   const monthPrefix = today.slice(0, 7)
 
   const {

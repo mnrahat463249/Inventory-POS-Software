@@ -280,7 +280,7 @@ export function RequiredItemsPage() {
                       : 'bg-[#EBF5FB] text-[#328CC6]'
                   }`}
                 >
-                  {r.productType === 'non_pharmacy' ? 'None-Pharmacy' : 'Pharmacy'}
+                  {r.productType === 'non_pharmacy' ? 'Non-Pharmacy' : 'Pharmacy'}
                 </span>
               </div>
               <div className="text-[10px] text-[#7B8494]">
@@ -450,7 +450,7 @@ export function RequiredItemsPage() {
         <StatCard
           label="Manual Requisitions"
           value={counts.manual}
-          subtext={`Pharmacy: ${counts.pharmacy} · None-Pharmacy: ${counts.nonPharmacy}`}
+          subtext={`Pharmacy: ${counts.pharmacy} · Non-Pharmacy: ${counts.nonPharmacy}`}
           icon={<ShoppingBag className="h-4 w-4" />}
           tone="neutral"
         />
@@ -464,7 +464,7 @@ export function RequiredItemsPage() {
               [
                 ['all', `All (${workspaceRows.length})`],
                 ['pharmacy', `Pharmacy (${counts.pharmacy})`],
-                ['non_pharmacy', `None-Pharmacy (${counts.nonPharmacy})`],
+                ['non_pharmacy', `Non-Pharmacy (${counts.nonPharmacy})`],
                 ['manual', `Manually Added (${counts.manual})`],
               ] as const
             ).map(([key, label]) => (
@@ -582,7 +582,7 @@ export function RequiredItemsPage() {
                     onChange={(e) => setManualType(e.target.value as ProductClassification)}
                   >
                     <option value="pharmacy">Pharmacy</option>
-                    <option value="non_pharmacy">None-Pharmacy</option>
+                    <option value="non_pharmacy">Non-Pharmacy</option>
                   </Select>
                 </div>
               </div>

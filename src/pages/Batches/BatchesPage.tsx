@@ -38,6 +38,7 @@ import {
   getDaysUntilExpiryAt,
   isProductDeleted,
   roundBdt,
+  toLocalDateKey,
 } from '@/utils/calculations'
 import { formatCurrency } from '@/utils/currency'
 import { formatDate, formatDateTime } from '@/utils/date'
@@ -83,9 +84,9 @@ export function BatchesPage() {
   const [addOpen, setAddOpen] = useState(false)
   const [productId, setProductId] = useState('')
   const [batchNumber, setBatchNumber] = useState('')
-  const [mfgDate, setMfgDate] = useState(new Date().toISOString().slice(0, 10))
+  const [mfgDate, setMfgDate] = useState(toLocalDateKey(new Date().toISOString()))
   const [expDate, setExpDate] = useState(
-    new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10)
+    toLocalDateKey(new Date(Date.now() + 365 * 86400000).toISOString())
   )
   const [qty, setQty] = useState('50')
   const [unitCost, setUnitCost] = useState('')

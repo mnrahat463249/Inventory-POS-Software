@@ -194,7 +194,8 @@ test('9. Multi-batch return restores quantities to exact original batches and re
   assert.equal(calculateSaleItemNetCogs(saleItem), 14040)
 })
 
-test('10 & 11. Expiry window boundaries (30/60/90 days) and batch-level stock valuation exclude expired/damaged/inactive', () => {
+test('10 & 11. Expiry window boundaries (30/60/90 days) and batch-level stock valuation exclude expired/damaged/inactive', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: REF_DATE })
   assert.equal(classifyBatchExpiry({ expiryDate: isoFromRef(-1), status: 'active' }, REF_DATE), 'expired')
   assert.equal(classifyBatchExpiry({ expiryDate: isoFromRef(0), status: 'active' }, REF_DATE), 'expiring_30')
   assert.equal(classifyBatchExpiry({ expiryDate: isoFromRef(30), status: 'active' }, REF_DATE), 'expiring_30')

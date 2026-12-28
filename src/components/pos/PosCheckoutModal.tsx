@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   Banknote,
   Building2,
   CheckCircle2,
@@ -63,6 +64,7 @@ export function PosCheckoutModal({
   vatRate,
   vatAmount,
   grandTotal,
+  rxItemNames = [],
   settings,
   onSuccess,
 }: {
@@ -88,6 +90,7 @@ export function PosCheckoutModal({
   vatRate: number
   vatAmount: number
   grandTotal: number
+  rxItemNames?: string[]
   settings?: AppSettings
   onSuccess: () => void
 }) {
@@ -102,14 +105,19 @@ export function PosCheckoutModal({
     { method: 'bkash', amount: roundMoney(grandTotal - roundMoney(grandTotal / 2)) },
   ])
   const [submitting, setSubmitting] = useState(false)
+  const [rxOverrideConfirmed, setRxOverrideConfirmed] = useState(false)
   const [completed, setCompleted] = useState<{ sale: Sale; items: SaleItem[] } | null>(null)
   const prevOpenRef = useRef(false)
+
+  const needsRxConfirmation =
+    rxItemNames.length > 0 && !prescriptionRef.trim() && !doctorName.trim()
 
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current
     prevOpenRef.current = open
     if (justOpened) {
       setCompleted(null)
+      setRxOverrideConfirmed(false)
       setMethod(settings?.pos.defaultPaymentMethod || 'cash')
       setPaidAmount(String(grandTotal))
       setTransactionRef('')
@@ -213,7 +221,10 @@ export function PosCheckoutModal({
             <Button variant="secondary" onClick={() => onOpenChange(false)} disabled={submitting}>
               Cancel
             </Button>
-            <Button onClick={handleConfirm} disabled={submitting}>
+            <Button
+              onClick={handleConfirm}
+              disabled={submitting || (needsRxConfirmation && !rxOverrideConfirmed)}
+            >
               {submitting ? 'Processing...' : `Confirm & Pay ${formatCurrency(grandTotal)}`}
             </Button>
           </>
@@ -291,6 +302,33 @@ export function PosCheckoutModal({
               </span>
             </div>
           </div>
+
+          {needsRxConfirmation && (
+            <div className="rounded-lg border border-[#F5D08A] bg-[#FFFBEB] p-3 space-y-2">
+              <div className="flex items-start gap-2 text-xs text-[#92400E]">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-[#D97706]" />
+                <div>
+                  <div className="font-bold">Prescription (Rx) Medicine Compliance Notice</div>
+                  <div className="text-[11px] mt-0.5">
+                    Cart includes Rx-only item(s):{' '}
+                    <strong>{rxItemNames.join(', ')}</strong> without a linked prescription
+                    reference or doctor name.
+                  </div>
+                </div>
+              </div>
+              <label className="flex items-center gap-2 text-xs text-[#78350F] cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={rxOverrideConfirmed}
+                  onChange={(e) => setRxOverrideConfirmed(e.target.checked)}
+                  className="h-4 w-4 accent-[#D97706]"
+                />
+                <span>
+                  I confirm valid prescription verification / pharmacist authorization to dispense
+                </span>
+              </label>
+            </div>
+          )}
 
           <div>
             <Label>Payment Method</Label>

@@ -937,5 +937,6 @@ export interface AppSettings {
     lastPayrollSeq?: number
     lastJournalSeq?: number
   }
+  initializedClean?: boolean
   updatedAt: string
 }

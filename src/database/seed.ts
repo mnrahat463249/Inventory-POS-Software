@@ -130,6 +130,12 @@ export async function seedDatabaseIfEmpty(): Promise<void> {
 }
 
 async function seedClinicalTablesIfEmpty(): Promise<void> {
+  if (typeof localStorage !== 'undefined' && localStorage.getItem('pharmacy_pos_skip_demo_seed') === '1') {
+    return
+  }
+  const existingSettings = await db.settings.get('app_settings')
+  if (existingSettings?.initializedClean) return
+
   const now = new Date().toISOString()
   const [patientsCount, doctorsCount, rxCount] = await Promise.all([
     db.patients.count(),
@@ -332,6 +338,14 @@ async function seedClinicalTablesIfEmpty(): Promise<void> {
 }
 
 async function runSeedIfEmpty(): Promise<void> {
+  const existingSettings = await db.settings.get('app_settings')
+  if (
+    existingSettings?.initializedClean ||
+    (typeof localStorage !== 'undefined' && localStorage.getItem('pharmacy_pos_skip_demo_seed') === '1')
+  ) {
+    return
+  }
+
   const existingCount = await db.products.count()
   if (existingCount > 0) {
     await seedClinicalTablesIfEmpty()
@@ -1006,8 +1020,8 @@ async function runSeedIfEmpty(): Promise<void> {
       address: 'Mirpur 10, Dhaka 1216',
       customerType: 'clinic',
       gender: '',
-      openingBalance: 1200,
-      outstandingBalance: 1850,
+      openingBalance: 0,
+      outstandingBalance: 650,
       totalPurchases: 28400,
       totalOrders: 8,
       status: 'active',
@@ -1028,7 +1042,7 @@ async function runSeedIfEmpty(): Promise<void> {
       address: 'Tejgaon Industrial Area, Dhaka',
       tradeLicense: 'TL-DHK-2021-8842',
       openingBalance: 0,
-      outstandingDue: 12500,
+      outstandingDue: 0,
       totalSupplied: 145000,
       totalOrders: 12,
       notes: 'Primary supplier for antibiotics and PPI',
@@ -1045,7 +1059,7 @@ async function runSeedIfEmpty(): Promise<void> {
       address: 'Tongi Industrial Estate, Gazipur',
       tradeLicense: 'TL-GZP-2020-4410',
       openingBalance: 0,
-      outstandingDue: 5400,
+      outstandingDue: 5300,
       totalSupplied: 98400,
       totalOrders: 9,
       notes: 'Inhalers, Paracetamol & Azithromycin',
@@ -1205,6 +1219,7 @@ async function runSeedIfEmpty(): Promise<void> {
       paymentMethod: 'cash',
       paymentStatus: 'partial',
       status: 'completed',
+      deliveryStatus: 'delivered',
       cashierId: 'staff-01',
       cashierName: 'Dr. Mahmudul Hasan',
       createdAt: isoDateTimeOffsetDays(-4, 15, 20),
@@ -1222,16 +1237,16 @@ async function runSeedIfEmpty(): Promise<void> {
       doctorId: 'doc-02',
       doctorName: 'Dr. Nusrat Chowdhury',
       itemsCount: 4,
-      subtotal: 1180,
+      subtotal: 1160,
       discountType: 'percent',
       discountValue: 5,
-      discountAmount: 59,
+      discountAmount: 58,
       insuranceAmount: 0,
       deliveryCharge: 60,
       vatRate: 5,
-      vatAmount: 56.05,
-      grandTotal: 1237.05,
-      paidAmount: 1237.05,
+      vatAmount: 55.1,
+      grandTotal: 1217.1,
+      paidAmount: 1217.1,
       dueAmount: 0,
       changeAmount: 0,
       paymentMethod: 'bkash',
@@ -1264,6 +1279,7 @@ async function runSeedIfEmpty(): Promise<void> {
       paymentMethod: 'cash',
       paymentStatus: 'paid',
       status: 'completed',
+      deliveryStatus: 'delivered',
       cashierId: 'staff-03',
       cashierName: 'Tanvir Ahmed',
       createdAt: isoDateTimeOffsetDays(-1, 18, 40),

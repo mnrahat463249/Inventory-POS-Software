@@ -1,5 +1,12 @@
+import type { ReactNode } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { ShieldAlert } from 'lucide-react'
+import { LoginScreen } from '@/components/auth/LoginScreen'
+import { Card } from '@/components/common/ui'
 import { AdminLayout } from '@/components/layout/AdminLayout'
+import { useActiveStaff } from '@/hooks/useData'
+import { useAuthStore } from '@/store/useAuthStore'
+import type { PermissionKey } from '@/types'
 import { PosPage } from '@/pages/POS/PosPage'
 import { DashboardPage } from '@/pages/Dashboard/DashboardPage'
 import { ProductsPage } from '@/pages/Products/ProductsPage'
@@ -28,45 +35,266 @@ import { StaffPage } from '@/pages/Staff/StaffPage'
 import { NotificationsPage } from '@/pages/Notifications/NotificationsPage'
 import { SettingsPage } from '@/pages/Settings/SettingsPage'
 
+function RequirePermission({
+  permission,
+  children,
+}: {
+  permission: PermissionKey
+  children: ReactNode
+}) {
+  const { activeStaff, hasPermission } = useActiveStaff()
+  if (!hasPermission(permission)) {
+    return (
+      <div className="max-w-lg mx-auto my-12">
+        <Card className="p-6 text-center space-y-2 border-[#F3C6C6]">
+          <ShieldAlert className="h-8 w-8 text-[#D94B4B] mx-auto" />
+          <h2 className="text-base font-bold text-[#202B3C]">Access Restricted</h2>
+          <p className="text-xs text-[#7B8494]">
+            Your active role (<strong>{activeStaff?.role || 'Staff'}</strong>) does not have
+            permission (<code className="font-mono">{permission}</code>) to access this module.
+          </p>
+        </Card>
+      </div>
+    )
+  }
+  return <>{children}</>
+}
+
+function DefaultHomeRedirect() {
+  const { hasPermission } = useActiveStaff()
+  if (hasPermission('pos.access')) return <Navigate to="/pos" replace />
+  if (hasPermission('inventory.view')) return <Navigate to="/inventory" replace />
+  if (hasPermission('reports.view')) return <Navigate to="/dashboard" replace />
+  return <Navigate to="/notifications" replace />
+}
+
 export function AppRouter() {
+  const unlockedStaffId = useAuthStore((s) => s.unlockedStaffId)
+
+  if (!unlockedStaffId) {
+    return <LoginScreen />
+  }
+
   return (
     <BrowserRouter>
       <Routes>
-        <Route path="/" element={<Navigate to="/pos" replace />} />
+        <Route path="/" element={<DefaultHomeRedirect />} />
 
         {/* Single Persistent Application Shell Wrapping ALL Routes Including POS & Dashboard */}
         <Route element={<AdminLayout />}>
-          <Route path="/pos" element={<PosPage />} />
-          <Route path="/dashboard" element={<DashboardPage />} />
-          <Route path="/products" element={<ProductsPage />} />
-          <Route path="/categories" element={<CategoriesPage />} />
-          <Route path="/brands" element={<BrandsPage />} />
-          <Route path="/setup" element={<SetupMastersPage />} />
-          <Route path="/inventory" element={<InventoryPage />} />
-          <Route path="/inventory/adjustments" element={<StockAdjustmentsPage />} />
-          <Route path="/inventory/batches" element={<BatchesPage />} />
-          <Route path="/required-items" element={<RequiredItemsPage />} />
+          <Route
+            path="/pos"
+            element={
+              <RequirePermission permission="pos.access">
+                <PosPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/dashboard"
+            element={
+              <RequirePermission permission="reports.view">
+                <DashboardPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/products"
+            element={
+              <RequirePermission permission="products.view">
+                <ProductsPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/categories"
+            element={
+              <RequirePermission permission="products.view">
+                <CategoriesPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/brands"
+            element={
+              <RequirePermission permission="products.view">
+                <BrandsPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/setup"
+            element={
+              <RequirePermission permission="settings.manage">
+                <SetupMastersPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/inventory"
+            element={
+              <RequirePermission permission="inventory.view">
+                <InventoryPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/inventory/adjustments"
+            element={
+              <RequirePermission permission="inventory.manage">
+                <StockAdjustmentsPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/inventory/batches"
+            element={
+              <RequirePermission permission="inventory.view">
+                <BatchesPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/required-items"
+            element={
+              <RequirePermission permission="inventory.view">
+                <RequiredItemsPage />
+              </RequirePermission>
+            }
+          />
           <Route path="/batches" element={<Navigate to="/inventory/batches" replace />} />
-          <Route path="/orders" element={<OrdersPage />} />
-          <Route path="/purchases" element={<PurchasesPage />} />
-          <Route path="/purchases/returns" element={<PurchaseReturnsPage />} />
-          <Route path="/sales" element={<SalesPage />} />
-          <Route path="/sales/returns" element={<SalesReturnsPage />} />
-          <Route path="/customers" element={<CustomersPage />} />
-          <Route path="/patients" element={<PatientsPage />} />
-          <Route path="/prescriptions" element={<PrescriptionsPage />} />
-          <Route path="/doctors" element={<DoctorsPage />} />
-          <Route path="/suppliers" element={<SuppliersPage />} />
-          <Route path="/expenses" element={<ExpensesPage />} />
-          <Route path="/accountant" element={<AccountantPage />} />
-          <Route path="/reports" element={<ReportsPage />} />
-          <Route path="/commercial" element={<CommercialProfitPage />} />
-          <Route path="/staff" element={<StaffPage />} />
+          <Route
+            path="/orders"
+            element={
+              <RequirePermission permission="sales.view">
+                <OrdersPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/purchases"
+            element={
+              <RequirePermission permission="purchases.view">
+                <PurchasesPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/purchases/returns"
+            element={
+              <RequirePermission permission="purchases.manage">
+                <PurchaseReturnsPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/sales"
+            element={
+              <RequirePermission permission="sales.view">
+                <SalesPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/sales/returns"
+            element={
+              <RequirePermission permission="sales.return">
+                <SalesReturnsPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/customers"
+            element={
+              <RequirePermission permission="customers.manage">
+                <CustomersPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/patients"
+            element={
+              <RequirePermission permission="patients.view_medical">
+                <PatientsPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/prescriptions"
+            element={
+              <RequirePermission permission="patients.view_medical">
+                <PrescriptionsPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/doctors"
+            element={
+              <RequirePermission permission="patients.view_medical">
+                <DoctorsPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/suppliers"
+            element={
+              <RequirePermission permission="suppliers.manage">
+                <SuppliersPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/expenses"
+            element={
+              <RequirePermission permission="expenses.manage">
+                <ExpensesPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/accountant"
+            element={
+              <RequirePermission permission="reports.view">
+                <AccountantPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/reports"
+            element={
+              <RequirePermission permission="reports.view">
+                <ReportsPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/commercial"
+            element={
+              <RequirePermission permission="reports.view">
+                <CommercialProfitPage />
+              </RequirePermission>
+            }
+          />
+          <Route
+            path="/staff"
+            element={
+              <RequirePermission permission="staff.manage">
+                <StaffPage />
+              </RequirePermission>
+            }
+          />
           <Route path="/notifications" element={<NotificationsPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
+          <Route
+            path="/settings"
+            element={
+              <RequirePermission permission="settings.manage">
+                <SettingsPage />
+              </RequirePermission>
+            }
+          />
         </Route>
 
-        <Route path="*" element={<Navigate to="/pos" replace />} />
+        <Route path="*" element={<DefaultHomeRedirect />} />
       </Routes>
     </BrowserRouter>
   )

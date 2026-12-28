@@ -229,7 +229,7 @@ export function StaffPage() {
     <div className="space-y-4">
       <PageHeader
         title="Staff Management, Roles & Permissions"
-        subtitle="Manage pharmacy staff accounts, local role-based access simulation (Express JWT/RBAC ready), and audit activity logs."
+        subtitle="Manage pharmacy staff accounts, role-based access permissions, attendance, payroll, and audit logs."
         breadcrumbs={[{ label: 'Finance & System' }, { label: 'Staff Management' }]}
         actions={
           <Button onClick={openCreate}>
@@ -254,7 +254,7 @@ export function StaffPage() {
           </div>
         </div>
         <span className="text-[11px] text-[#328CC6] font-medium">
-          Server-side JWT auth will plug into Express backend in Phase 2
+          PIN-protected role-based access control active
         </span>
       </Card>
 

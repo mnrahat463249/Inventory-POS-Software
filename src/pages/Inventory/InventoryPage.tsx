@@ -456,7 +456,7 @@ export function InventoryPage() {
             ],
             ['valuation', 'Stock Valuation'],
             ['snapshots', `Stock Position & Snapshots (${snapshots.length})`],
-            ['item_sales', `ItemSales Velocity & Audit (${itemSalesAudit.length})`],
+            ['item_sales', `Item Sales Velocity & Audit (${itemSalesAudit.length})`],
           ] as [InventoryTab, string][]
         ).map(([key, label]) => (
           <button
@@ -920,7 +920,7 @@ export function InventoryPage() {
               }
             >
               <Download className="h-3.5 w-3.5" />
-              Export ItemSales CSV
+              Export Item Sales CSV
             </Button>
           </div>
           <div className="rounded-lg border border-[#E5EAF0] bg-white overflow-x-auto">

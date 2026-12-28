@@ -1036,6 +1036,7 @@ export async function completePosCheckout(
         transactionRef: payload.transactionRef?.trim() || undefined,
         paymentStatus,
         status: 'completed',
+        deliveryStatus: totals.deliveryCharge > 0 ? 'pending' : 'delivered',
         returnedSubtotal: 0,
         returnedVatAmount: 0,
         returnedTotal: 0,
@@ -1067,6 +1068,7 @@ export async function completePosCheckout(
             lineTotal: netLine,
             batchAllocations: allocations,
             returnedQuantity: 0,
+            deliveredQuantity: totals.deliveryCharge > 0 ? 0 : quantity,
           }
         }
       )
@@ -2161,8 +2163,8 @@ export async function generatePurchaseOrderFromRequiredItems(params: {
     throw new Error('Select at least one catalog product with a positive quantity to generate a Purchase Order.')
   }
 
-  const today = new Date().toISOString().slice(0, 10)
-  const nextYear = new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10)
+  const today = toLocalDateKey(new Date().toISOString())
+  const nextYear = toLocalDateKey(new Date(Date.now() + 365 * 86400000).toISOString())
 
   const poItems: CreatePurchasePayload['items'] = []
   const manualIds: string[] = []
@@ -3916,7 +3918,7 @@ export async function createStaffMember(data: Omit<StaffMember, 'id' | 'joinedAt
   const member: StaffMember = {
     ...data,
     id: uid('staff'),
-    joinedAt: new Date().toISOString().slice(0, 10),
+    joinedAt: toLocalDateKey(new Date().toISOString()),
     lastActiveAt: new Date().toISOString(),
   }
   await repositories.staff.create(member)
@@ -3984,10 +3986,180 @@ export async function markAllNotificationsRead(): Promise<void> {
  * BACKUP & RESTORE (INDEXEDDB SNAPSHOT)
  * ========================================================================== */
 
+export async function verifyStaffPin(staffId: string, pin: string): Promise<StaffMember> {
+  const member = await repositories.staff.getById(staffId)
+  if (!member) throw new Error('Staff account not found.')
+  if (member.status !== 'active') throw new Error('This staff account is inactive.')
+  const expectedPin = (member.pinCode || '1234').trim()
+  if (pin.trim() !== expectedPin) {
+    throw new Error('Incorrect PIN / Passcode.')
+  }
+  const now = new Date().toISOString()
+  await repositories.staff.update(member.id, { lastActiveAt: now })
+  await switchActiveStaff(member.id)
+  return { ...member, lastActiveAt: now }
+}
+
+export async function updateStaffPin(
+  staffId: string,
+  currentPin: string,
+  newPin: string
+): Promise<void> {
+  const member = await repositories.staff.getById(staffId)
+  if (!member) throw new Error('Staff account not found.')
+  const expectedPin = (member.pinCode || '1234').trim()
+  if (currentPin.trim() !== expectedPin) {
+    throw new Error('Current PIN / Password is incorrect.')
+  }
+  const trimmedNew = newPin.trim()
+  if (trimmedNew.length < 4) {
+    throw new Error('New PIN / Password must be at least 4 characters.')
+  }
+  await repositories.staff.update(member.id, { pinCode: trimmedNew })
+  await logActivity('Security', 'Updated PIN/Password', `Updated login credentials for ${member.name}.`)
+}
+
+export async function clearDemoDataForProduction(): Promise<void> {
+  const now = new Date().toISOString()
+  const existingSettings = await db.settings.get('app_settings')
+  const existingStaff = await db.staff.toArray()
+  const adminStaff =
+    existingStaff.find((s) => s.id === existingSettings?.user.activeStaffId) ||
+    existingStaff.find((s) => s.role === 'Super Admin' || s.role === 'Admin') ||
+    existingStaff[0]
+
+  const walkInCustomer: Customer = {
+    id: 'cust-walkin',
+    customerCode: 'CUS-0000',
+    name: 'Walk-in Customer',
+    phone: '',
+    customerType: 'walk_in',
+    status: 'active',
+    openingBalance: 0,
+    outstandingBalance: 0,
+    totalPurchases: 0,
+    totalOrders: 0,
+    loyaltyPoints: 0,
+    isDefaultWalkIn: true,
+    createdAt: now,
+    updatedAt: now,
+  }
+
+  await db.transaction(
+    'rw',
+    [
+      db.products,
+      db.batches,
+      db.stockMovements,
+      db.sales,
+      db.saleItems,
+      db.draftSales,
+      db.purchases,
+      db.purchaseItems,
+      db.customers,
+      db.patients,
+      db.doctors,
+      db.prescriptions,
+      db.suppliers,
+      db.payments,
+      db.expenses,
+      db.returns,
+      db.notifications,
+      db.activityLogs,
+      db.requiredItems,
+      db.goodsReceivedNotes,
+      db.stockSnapshots,
+      db.orders,
+      db.loyaltyTransactions,
+      db.staffAttendance,
+      db.payrollRecords,
+      db.journalEntries,
+      db.cashDrawers,
+      db.fixedAssets,
+      db.fiscalYears,
+      db.settings,
+    ],
+    async () => {
+      await Promise.all([
+        db.products.clear(),
+        db.batches.clear(),
+        db.stockMovements.clear(),
+        db.sales.clear(),
+        db.saleItems.clear(),
+        db.draftSales.clear(),
+        db.purchases.clear(),
+        db.purchaseItems.clear(),
+        db.customers.clear(),
+        db.patients.clear(),
+        db.doctors.clear(),
+        db.prescriptions.clear(),
+        db.suppliers.clear(),
+        db.payments.clear(),
+        db.expenses.clear(),
+        db.returns.clear(),
+        db.notifications.clear(),
+        db.activityLogs.clear(),
+        db.requiredItems.clear(),
+        db.goodsReceivedNotes.clear(),
+        db.stockSnapshots.clear(),
+        db.orders.clear(),
+        db.loyaltyTransactions.clear(),
+        db.staffAttendance.clear(),
+        db.payrollRecords.clear(),
+        db.journalEntries.clear(),
+        db.cashDrawers.clear(),
+        db.fixedAssets.clear(),
+        db.fiscalYears.clear(),
+      ])
+
+      await db.customers.put(walkInCustomer)
+
+      if (existingSettings) {
+        await db.settings.put({
+          ...existingSettings,
+          pos: {
+            ...existingSettings.pos,
+            defaultCustomerId: 'cust-walkin',
+          },
+          user: {
+            ...existingSettings.user,
+            activeStaffId: adminStaff?.id || existingSettings.user.activeStaffId,
+          },
+          sequences: {
+            lastInvoiceSeq: 1000,
+            lastPurchaseSeq: 1000,
+            lastGrnSeq: 1000,
+            lastPaymentSeq: 1000,
+            lastReturnSeq: 1000,
+            lastSnapshotSeq: 1000,
+            lastOrderSeq: 1000,
+            lastPayrollSeq: 1000,
+            lastJournalSeq: 1000,
+          },
+          initializedClean: true,
+          updatedAt: now,
+        })
+      }
+    }
+  )
+
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem('pharmacy_pos_skip_demo_seed', '1')
+  }
+
+  await logActivity(
+    'Settings',
+    'Cleared Demo Data',
+    'Reset transactional & catalog data for clean production start while keeping store settings, staff, and chart of accounts.'
+  )
+}
+
 export async function exportFullDatabaseBackup(): Promise<string> {
+  const settings = await db.settings.get('app_settings')
   const snapshot = {
-    application: 'Demo Pharmacy Management',
-    version: 1,
+    application: settings?.store.storeName || 'Pharmacy POS Management',
+    schema: 'pharmacy-pos-backup',
+    version: 2,
     exportedAt: new Date().toISOString(),
     data: {
       products: await db.products.toArray(),
@@ -4013,9 +4185,22 @@ export async function exportFullDatabaseBackup(): Promise<string> {
       staff: await db.staff.toArray(),
       activityLogs: await db.activityLogs.toArray(),
       settings: await db.settings.toArray(),
+      requiredItems: await db.requiredItems.toArray(),
+      goodsReceivedNotes: await db.goodsReceivedNotes.toArray(),
+      stockSnapshots: await db.stockSnapshots.toArray(),
+      orders: await db.orders.toArray(),
+      loyaltyTransactions: await db.loyaltyTransactions.toArray(),
+      masterRecords: await db.masterRecords.toArray(),
+      staffAttendance: await db.staffAttendance.toArray(),
+      payrollRecords: await db.payrollRecords.toArray(),
+      accounts: await db.accounts.toArray(),
+      journalEntries: await db.journalEntries.toArray(),
+      cashDrawers: await db.cashDrawers.toArray(),
+      fixedAssets: await db.fixedAssets.toArray(),
+      fiscalYears: await db.fiscalYears.toArray(),
     },
   }
-  await logActivity('Settings', 'Exported Backup', 'Exported complete IndexedDB JSON backup.')
+  await logActivity('Settings', 'Exported Backup', 'Exported complete database backup (all 36 tables).')
   return JSON.stringify(snapshot, null, 2)
 }
 
@@ -4027,7 +4212,7 @@ export async function restoreFullDatabaseBackup(jsonContent: string): Promise<vo
     throw new Error('Invalid JSON backup file.')
   }
   if (!parsed?.data || !Array.isArray(parsed.data.products)) {
-    throw new Error('Backup file does not match Demo Pharmacy Management schema.')
+    throw new Error('Backup file does not match Pharmacy POS backup schema.')
   }
 
   const d = parsed.data
@@ -4057,6 +4242,19 @@ export async function restoreFullDatabaseBackup(jsonContent: string): Promise<vo
       db.staff,
       db.activityLogs,
       db.settings,
+      db.requiredItems,
+      db.goodsReceivedNotes,
+      db.stockSnapshots,
+      db.orders,
+      db.loyaltyTransactions,
+      db.masterRecords,
+      db.staffAttendance,
+      db.payrollRecords,
+      db.accounts,
+      db.journalEntries,
+      db.cashDrawers,
+      db.fixedAssets,
+      db.fiscalYears,
     ],
     async () => {
       await Promise.all([
@@ -4083,11 +4281,24 @@ export async function restoreFullDatabaseBackup(jsonContent: string): Promise<vo
         db.staff.clear(),
         db.activityLogs.clear(),
         db.settings.clear(),
+        db.requiredItems.clear(),
+        db.goodsReceivedNotes.clear(),
+        db.stockSnapshots.clear(),
+        db.orders.clear(),
+        db.loyaltyTransactions.clear(),
+        db.masterRecords.clear(),
+        db.staffAttendance.clear(),
+        db.payrollRecords.clear(),
+        db.accounts.clear(),
+        db.journalEntries.clear(),
+        db.cashDrawers.clear(),
+        db.fixedAssets.clear(),
+        db.fiscalYears.clear(),
       ])
 
       if (d.products?.length) await db.products.bulkPut(d.products as Product[])
       if (d.categories?.length) await db.categories.bulkPut(d.categories as Category[])
-      if (d.brands?.length) await db.brands.bulkPut(d.brands as never[])
+      if (d.brands?.length) await db.brands.bulkPut(d.brands as Brand[])
       if (d.batches?.length) await db.batches.bulkPut(d.batches as Batch[])
       if (d.stockMovements?.length) await db.stockMovements.bulkPut(d.stockMovements as StockMovement[])
       if (d.sales?.length) await db.sales.bulkPut(d.sales as Sale[])
@@ -4108,8 +4319,25 @@ export async function restoreFullDatabaseBackup(jsonContent: string): Promise<vo
       if (d.staff?.length) await db.staff.bulkPut(d.staff as StaffMember[])
       if (d.activityLogs?.length) await db.activityLogs.bulkPut(d.activityLogs as ActivityLog[])
       if (d.settings?.length) await db.settings.bulkPut(d.settings as AppSettings[])
+      if (d.requiredItems?.length) await db.requiredItems.bulkPut(d.requiredItems as RequiredItem[])
+      if (d.goodsReceivedNotes?.length) await db.goodsReceivedNotes.bulkPut(d.goodsReceivedNotes as GoodsReceivedNote[])
+      if (d.stockSnapshots?.length) await db.stockSnapshots.bulkPut(d.stockSnapshots as StockSnapshot[])
+      if (d.orders?.length) await db.orders.bulkPut(d.orders as Order[])
+      if (d.loyaltyTransactions?.length) await db.loyaltyTransactions.bulkPut(d.loyaltyTransactions as LoyaltyTransaction[])
+      if (d.masterRecords?.length) await db.masterRecords.bulkPut(d.masterRecords as MasterRecord[])
+      if (d.staffAttendance?.length) await db.staffAttendance.bulkPut(d.staffAttendance as StaffAttendance[])
+      if (d.payrollRecords?.length) await db.payrollRecords.bulkPut(d.payrollRecords as PayrollRecord[])
+      if (d.accounts?.length) await db.accounts.bulkPut(d.accounts as Account[])
+      if (d.journalEntries?.length) await db.journalEntries.bulkPut(d.journalEntries as JournalEntry[])
+      if (d.cashDrawers?.length) await db.cashDrawers.bulkPut(d.cashDrawers as CashDrawerSession[])
+      if (d.fixedAssets?.length) await db.fixedAssets.bulkPut(d.fixedAssets as FixedAsset[])
+      if (d.fiscalYears?.length) await db.fiscalYears.bulkPut(d.fiscalYears as FiscalYear[])
     }
   )
+
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem('pharmacy_pos_skip_demo_seed', '1')
+  }
 
   await logActivity('Settings', 'Restored Backup', 'Restored full database backup from JSON file.')
 }

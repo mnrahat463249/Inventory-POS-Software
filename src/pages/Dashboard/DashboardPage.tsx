@@ -204,7 +204,7 @@ export function DashboardPage() {
     <div className="space-y-4">
       <PageHeader
         title="Demo Pharmacy — Executive Dashboard"
-        subtitle="Real-time financial metrics, batch-level COGS, stock health, and counter analytics computed from IndexedDB records in BDT (৳)."
+        subtitle="Real-time financial metrics, batch-level COGS, stock health, and counter analytics in BDT (৳)."
         breadcrumbs={[{ label: 'Dashboard' }]}
         actions={
           <Button onClick={() => navigate('/pos')} className="hidden sm:inline-flex">

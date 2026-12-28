@@ -42,6 +42,7 @@ import {
   getPurchaseItemProgress,
   getPurchaseReceivingSummary,
   roundBdt,
+  toLocalDateKey,
 } from '@/utils/calculations'
 import { formatCurrency, roundMoney } from '@/utils/currency'
 import { formatDate, formatDateTime } from '@/utils/date'
@@ -84,8 +85,8 @@ export function PurchasesPage() {
   const settings = useSettings()
 
   const physicalProducts = useMemo(() => products.filter((p) => !p.isService), [products])
-  const today = new Date().toISOString().slice(0, 10)
-  const nextYear = new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10)
+  const today = toLocalDateKey(new Date().toISOString())
+  const nextYear = toLocalDateKey(new Date(Date.now() + 365 * 86400000).toISOString())
 
   const [activeTab, setActiveTab] = useState<'orders' | 'grns'>('orders')
   const [createOpen, setCreateOpen] = useState(false)

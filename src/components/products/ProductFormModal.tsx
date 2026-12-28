@@ -298,7 +298,7 @@ export function ProductFormModal({
             )}
           </div>
           <div className="flex-1 text-center sm:text-left">
-            <div className="text-xs font-semibold text-[#202B3C]">Product Image (IndexedDB Storage)</div>
+            <div className="text-xs font-semibold text-[#202B3C]">Product Image</div>
             <p className="text-[11px] text-[#7B8494] mt-0.5">
               Upload JPG, JPEG, PNG, or WebP (max 5 MB). You can replace or delete the image anytime.
             </p>
@@ -341,7 +341,7 @@ export function ProductFormModal({
             <Label>Classification *</Label>
             <Select {...register('productType')}>
               <option value="pharmacy">Pharmacy</option>
-              <option value="non_pharmacy">None-Pharmacy</option>
+              <option value="non_pharmacy">Non-Pharmacy</option>
             </Select>
           </div>
           <div>

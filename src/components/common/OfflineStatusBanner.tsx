@@ -45,7 +45,7 @@ export function OfflineStatusBanner() {
       {!status.isOnline && (
         <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-[#F5D6A7] bg-[#FFFBEB] px-3 py-1.5 text-xs font-medium text-[#92400E] shadow-md">
           <WifiOff className="h-3.5 w-3.5 shrink-0 text-[#D97706]" />
-          <span>Offline Mode — Local POS &amp; IndexedDB active</span>
+          <span>Offline Mode — Local POS Storage Active</span>
         </div>
       )}
 
